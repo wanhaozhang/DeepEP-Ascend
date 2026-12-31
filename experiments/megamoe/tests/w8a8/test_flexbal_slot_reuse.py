@@ -635,7 +635,7 @@ def test_megatron_shared_snapshot(backend, monkeypatch, phase, forward_count, dg
             return quant(weight)
 
         monkeypatch.setattr(flex, "_block_quant", observe)
-        prepared = flex.prepare_shared_weights((), masters, masters[0].device, phase=phase)
+        prepared = flex.prepare_bundled_shared_weights((), masters, masters[0].device, phase=phase)
         for actual, source in zip(calls, masters, strict=True):
             np.testing.assert_array_equal(actual, source.data[0])
             assert np.shares_memory(actual, source.data)

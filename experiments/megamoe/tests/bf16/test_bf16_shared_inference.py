@@ -80,7 +80,6 @@ def make_buffer(monkeypatch):
         monkeypatch.setattr(module, "collective_check", check)
     for module in (_bf16, balancing):
         monkeypatch.setattr(module, "require_native", lambda _: native)
-    monkeypatch.setattr(balancing, "_gather", lambda group, value, stage: [value, value])
 
     def create(path, count):
         group = StoreGroup(None, 0, 2, prefix="test")

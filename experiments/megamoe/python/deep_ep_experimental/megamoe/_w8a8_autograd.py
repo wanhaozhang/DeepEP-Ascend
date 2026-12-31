@@ -952,10 +952,13 @@ def _launch_forward(
         caller = torch.npu.current_stream(x.device)
         for operand in prepared:
             if not rank_launch:
-                if caller != operand.stream:
+                if caller == operand.stream:
+                    allocations.remember(operand.forward_pair + (operand.dgrad_pair or ()))
+                else:
                     caller.wait_event(operand.ready)
-                for value in operand.forward_pair:
-                    value.record_stream(caller)
+                    if placement is not None:
+                        for value in operand.forward_pair:
+                            value.record_stream(caller)
         q1, q2 = (operand.forward_pair for operand in prepared)
     else:
         legacy, _ = _routed_weight_layout(w1, w2)
@@ -1192,6 +1195,7 @@ class W8A8Function(torch.autograd.Function):
             with torch.npu.stream(owner._weight_stream):
                 shared_dgrad = _shared_dgrad_from_blocks(*blocks)
                 ctx.shared_dgrad_ready = owner._weight_stream.record_event()
+        ctx.has_shared_dgrad = bool(shared_dgrad)
         if placement is not None:
             placement.physical_counts = state.counts
         if finish_forward is not None:
@@ -1270,7 +1274,7 @@ class W8A8Function(torch.autograd.Function):
     def backward(ctx, dy, _counts=None, shared_dy=None):
         w1, w2, dispatch, scales, token, ts, routes, offsets, shared_x, sw1, sw2, shared_z, *saved = ctx.saved_tensors
         shared_dgrad = ()
-        if ctx.shared_dgrad_ready is not None:
+        if ctx.has_shared_dgrad:
             saved, shared_dgrad = saved[:-4], saved[-4:]
         shared_w1 = ()
         if ctx.has_shared_w1:
@@ -1329,14 +1333,15 @@ class W8A8Function(torch.autograd.Function):
                             check_epoch(bwd_slot, w_epoch, "backward")
                         if caller != weight.stream:
                             caller.wait_event(weight.ready)
-                        for tensor in weight.dgrad_pair:
-                            tensor.record_stream(caller)
+                            if is_flexbal:
+                                for tensor in weight.dgrad_pair:
+                                    tensor.record_stream(caller)
             elif ctx.saved_weight_slot is not None:
                 active_slot, epoch = ctx.saved_weight_slot
                 if hasattr(owner, "_check_symmetric_slot_epoch"):
                     owner._check_symmetric_slot_epoch(active_slot, epoch, "backward")
             replica_pipeline = not owner._udma_stages or (
-                owner._p1_udma_replica_pipeline and w1 is None and dy.shape[0] % 64 == 0
+                getattr(owner, "_p1_udma_replica_pipeline", False) and w1 is None and dy.shape[0] % 64 == 0
             )
             shared_fast_ok = (
                 (ctx.shared_mx and getattr(owner, "fuse_shared_and_redispatch", False) and ctx.shared_backward is None)
@@ -1369,7 +1374,7 @@ class W8A8Function(torch.autograd.Function):
             maps = routes[:rows]
             # Keep the compact MXFP8 descriptor for the FlexBal kernel. Native and
             # BF16 paths use separate views into capacity-strided raw planes.
-            if not ctx.recompute and (not physical or saved[0].dtype == torch.bfloat16):
+            if not ctx.recompute and (not is_flexbal or saved[0].dtype == torch.bfloat16):
                 saved = _saved_gate_up_planes(saved[0], rows, owner.intermediate_hidden, ctx.limit)
             token_pair = () if token is None else (token, ts)
             if ctx.rebuild_dispatch is not None:
@@ -1434,9 +1439,10 @@ class W8A8Function(torch.autograd.Function):
                             caller.wait_event(provided_shared.ready)
                         shared_dgrad = provided_shared.dgrad
                         shared_w1 = provided_shared.forward[:2] if recompute_shared else ()
-                        for plane in shared_w1:
-                            plane.record_stream(caller)
-                    elif shared_dgrad:
+                        if is_flexbal and caller != provided_shared.stream:
+                            for plane in shared_w1:
+                                plane.record_stream(caller)
+                    elif shared_dgrad and ctx.shared_dgrad_ready is not None and caller is not None:
                         caller.wait_event(ctx.shared_dgrad_ready)
                     if recompute_shared:
                         weight_operand = (
@@ -1449,8 +1455,10 @@ class W8A8Function(torch.autograd.Function):
                             shared_w1 = weight_operand(gate_up)
                     if shared_dgrad:
                         dgrad_planes = shared_dgrad
-                        for plane in dgrad_planes:
-                            plane.record_stream(caller)
+                        if is_flexbal and (provided_shared is None or caller != provided_shared.stream):
+                            if caller is not None:
+                                for plane in dgrad_planes:
+                                    plane.record_stream(caller)
                     else:
                         dgrad_planes = _shared_weight_planes(
                             owner,

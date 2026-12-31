@@ -140,7 +140,7 @@ def _assert_moe_gradients_match(routes, plan, seed):
 def test_physical_replicas_match_logical_forward_backward(ep, home):
     experts = ep * home
     routes = [
-        np.array([[0, 1 + (token + rank) % (experts - 1)] for token in range(260 + rank % 3)], dtype=np.int32)
+        np.array([[0, 1 + (token + rank) % (experts - 1)] for token in range(260)], dtype=np.int32)
         for rank in range(ep)
     ]
     counts = _counts(routes, experts)

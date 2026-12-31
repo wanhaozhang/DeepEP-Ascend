@@ -459,6 +459,7 @@ def test_autograd_shared_save_and_native_replay(
         hidden=h,
         intermediate_hidden=f,
         max_recv_tokens=m,
+        flexbal=True,
     )
     if fast_path:
         owner._w8a8_standalone = owner.fuse_shared_and_redispatch = owner.flexbal = True
@@ -819,10 +820,10 @@ def test_training_selects_native_weight_grad_dtype(
     )
     observed = []
 
-    def backward(dy, _packed_p, *args, fp32_weight_grad, weight_grad_out, token_pitch_rows):
+    def backward(dy, _packed_p, *args, transpose_weight_grad, fp32_weight_grad, weight_grad_out, token_pitch_rows):
         # One 256-row pitch per nonempty expert, even with an empty middle expert.
         assert token_pitch_rows == (256 if experts == 1 else 512)
-        assert not args[-1]
+        assert not transpose_weight_grad
         observed.append(fp32_weight_grad)
         native_dtype = torch.float32 if fp32_weight_grad else torch.bfloat16
         assert all(actual is expected for actual, expected in zip(weight_grad_out, destinations or (), strict=True))
@@ -948,7 +949,7 @@ def test_zero_copy_requires_both_layouts_in_one_layer():
 
 def test_shared_weight_plane_cache_tracks_storage_version_and_layout(monkeypatch):
     implementation = _training_module("_w8a8_autograd")
-    owner = SimpleNamespace(_mx_shared_weight_planes={})
+    owner = SimpleNamespace(_mx_shared_weight_planes={}, flexbal=True)
     waits, recorded = [], []
 
     class Stream:
@@ -1132,7 +1133,7 @@ def test_flexbal_counts_reduce_only_when_requested(monkeypatch, return_counts, w
             launches.append("counts")
             return torch.tensor([[2, 0], [1, 1]], dtype=torch.int32)
 
-    monkeypatch.setattr(_rank_plan, "W8A8DeviceRankPlan", lambda *args, locality=False: Placement())
+    monkeypatch.setattr(_rank_plan, "W8A8DeviceRankPlan", lambda *args, **kwargs: Placement())
     monkeypatch.setattr(op, "_block_quant", lambda w: (w, w, w))
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *_: None)
     from contextlib import nullcontext

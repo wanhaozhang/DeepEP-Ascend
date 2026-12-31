@@ -25,9 +25,9 @@ def _publish_training_signatures():
     # Framework adapters use inspect.signature to decide which optional
     # arguments to send. The factory accepts both the BF16 and W8A8 options.
     from inspect import signature
-    from . import _w8a8_api
+    from . import _w8a8
 
-    w8a8 = signature(_w8a8_api.W8A8Buffer.__init__)
+    w8a8 = signature(_w8a8.W8A8Buffer.__init__)
     params = dict(w8a8.parameters)
     for name, param in signature(SymmBuffer.__init__).parameters.items():
         params.setdefault(name, param)
@@ -42,7 +42,7 @@ def _publish_training_signatures():
         prepare_quantized_w8a8_weights,
         register_w8a8_weights,
     ):
-        implementation = getattr(_w8a8_api, op.__name__)
+        implementation = getattr(_w8a8, op.__name__)
         op.__signature__ = signature(implementation)
         op.__doc__ = implementation.__doc__
 

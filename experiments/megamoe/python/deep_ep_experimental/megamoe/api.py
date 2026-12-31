@@ -960,7 +960,7 @@ class SymmBuffer:
             if mma_type == "fp8xfp8":
                 if kwargs.get("need_grad", False) is False:
                     _check_build_mode(False, False)
-                from ._w8a8_api import W8A8Buffer
+                from ._w8a8 import W8A8Buffer
 
                 return object.__new__(W8A8Buffer)
             if mma_type == "bf16xbf16" and flexbal:
@@ -2756,7 +2756,7 @@ def _run(
                 b._prepare(data.shape[0], capturing=capturing)
                 shared_mx = ()
                 if shared[0] is not None and b.shared_precision == "mxfp8":
-                    from ._w8a8 import _shared_operand
+                    from ._w8a8_autograd import _shared_operand
 
                     # Only a routed BF16 input is quantized by the inline dispatch stage.
                     if separate_io and not mx_input:
@@ -3019,26 +3019,26 @@ def fp4_fp4_mega_moe(
 
 def prepare_shared_w8a8_weights(*args, **kwargs):
     """Expose shared MXFP8 planes to W8A8 training without repacking W1 dgrad."""
-    from ._w8a8_api import prepare_shared_w8a8_weights as prepare
+    from ._w8a8 import prepare_shared_w8a8_weights as prepare
 
     return prepare(*args, **kwargs)
 
 
 def prepare_w8a8_weights(*args, **kwargs):
     """Prepare local weights or register them with the selected training buffer."""
-    from ._w8a8_api import prepare_w8a8_weights as prepare
+    from ._w8a8 import prepare_w8a8_weights as prepare
 
     return prepare(*args, **kwargs)
 
 
 def register_w8a8_weights(*args, **kwargs):
-    from ._w8a8_api import register_w8a8_weights as register
+    from ._w8a8 import register_w8a8_weights as register
 
     return register(*args, **kwargs)
 
 
 def prepare_quantized_w8a8_weights(*args, **kwargs):
-    from ._w8a8_api import prepare_quantized_w8a8_weights as prepare
+    from ._w8a8 import prepare_quantized_w8a8_weights as prepare
 
     return prepare(*args, **kwargs)
 

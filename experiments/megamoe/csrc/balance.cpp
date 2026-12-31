@@ -27,6 +27,13 @@ extern "C" void moonep_rank_budget_do(
 
 extern "C" void moonep_control_do(uint32_t, void*, uint8_t*, uint8_t*, int, int, int, uint64_t, uint64_t, int);
 
+#if DEEPEP_MEGAMOE_BUILD_BF16_TRAIN
+extern "C" void mega_moe_bf16_restore_replica_weights_do(uint32_t block_dim, void* stream, uint8_t* context,
+                                                         uint8_t* first, uint8_t* second, uint8_t* mapping,
+                                                         uint8_t* output1, uint8_t* output2,
+                                                         const MegaMoeBalance::KernelConfig* config);
+#endif
+
 namespace deepep::megamoe::bf16 {
 constexpr auto kWindowError = "symmetric buffer is too small for balance weights and gradient scratch";
 namespace {
@@ -228,6 +235,49 @@ void BalancePlan::CheckReplicaReady(const torch::Tensor& ready) const
 }
 
 #if DEEPEP_MEGAMOE_BUILD_BF16_TRAIN
+void BalancePlan::restore_replica_weights(torch::Tensor weight1, torch::Tensor weight2,
+                                          torch::Tensor physical_to_logical, torch::Tensor output1,
+                                          torch::Tensor output2)
+{
+    CheckAlive();
+    TORCH_CHECK(MegaMoeReplicaForward::ScratchFits(config_.hidden, config_.world, config_.home + config_.replicas),
+                "balanced BF16 replica copy scratch does not fit in AIV1 UB");
+    auto check_weights = [&](const torch::Tensor& w1, const torch::Tensor& w2, int64_t experts) {
+        CheckTensor(w1, 3, "balance weight1");
+        CheckTensor(w2, 3, "balance weight2");
+        TORCH_CHECK(w1.device() == context_.device() && w2.device() == context_.device() &&
+                        w1.scalar_type() == torch::kBFloat16 && w2.scalar_type() == torch::kBFloat16 &&
+                        w1.size(0) == experts && w2.size(0) == experts,
+                    "balance weights must be BF16 [experts, ...] on the plan device");
+        const bool w1_ok = (w1.size(1) == config_.hidden && w1.size(2) == 2 * config_.ffn) ||
+                           (w1.size(1) == 2 * config_.ffn && w1.size(2) == config_.hidden);
+        const bool w2_ok = (w2.size(1) == config_.ffn && w2.size(2) == config_.hidden) ||
+                           (w2.size(1) == config_.hidden && w2.size(2) == config_.ffn);
+        TORCH_CHECK(w1_ok && w2_ok, "balance weight shapes disagree with plan hidden/intermediate dimensions");
+    };
+    check_weights(weight1, weight2, config_.home);
+    CheckMap(physical_to_logical);
+    TORCH_CHECK(config_.replicas > 0, "restore_replica_weights requires replica_slots > 0");
+    const bool compact = output1.size(0) == config_.replicas;
+    check_weights(output1, output2, compact ? config_.replicas : config_.home + config_.replicas);
+    TORCH_CHECK(weight1.size(1) == output1.size(1) && weight2.size(1) == output2.size(1),
+                "replica outputs must preserve the home layout");
+    torch::Tensor replicaOut1 = output1;
+    torch::Tensor replicaOut2 = output2;
+    if (!compact) {
+        output1.narrow(0, 0, config_.home).copy_(weight1);
+        output2.narrow(0, 0, config_.home).copy_(weight2);
+        replicaOut1 = output1.narrow(0, config_.home, config_.replicas);
+        replicaOut2 = output2.narrow(0, config_.home, config_.replicas);
+    }
+    const auto stream = c10_npu::getCurrentNPUStream();
+    mega_moe_bf16_restore_replica_weights_do(platform_.aic, stream.stream(), Ptr(context_), Ptr(weight1), Ptr(weight2),
+                                             Ptr(physical_to_logical), Ptr(replicaOut1), Ptr(replicaOut2), &config_);
+    for (const auto* tensor : {&weight1, &weight2, &physical_to_logical, &output1, &output2, &context_}) {
+        Record(*tensor);
+    }
+}
+
 torch::Tensor BalancePlan::make_forward_descriptor(torch::Tensor physical_to_logical, torch::Tensor ready,
                                                    bool stream_weights, c10::optional<torch::Tensor> peer_home_weights)
 {

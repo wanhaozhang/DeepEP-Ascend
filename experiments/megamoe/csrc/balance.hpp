@@ -25,6 +25,8 @@ public:
                 bool zero_copy_weights = false, uint32_t grad_element_bytes = 4);
 
 #if DEEPEP_MEGAMOE_BUILD_BF16_TRAIN
+    void restore_replica_weights(torch::Tensor weight1, torch::Tensor weight2, torch::Tensor physical_to_logical,
+                                 torch::Tensor output1, torch::Tensor output2);
     torch::Tensor make_forward_descriptor(torch::Tensor physical_to_logical, torch::Tensor ready, bool stream_weights,
                                           c10::optional<torch::Tensor> peer_home_weights = c10::nullopt);
 #endif

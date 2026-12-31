@@ -12,7 +12,14 @@ from ._rank_plan import RANK_PLANNERS
 
 
 @torch.no_grad()
-def prepare_execution(owner, has_replicas, physical_map, w1, w2, *, direct_home=False, peer_home_weights=None):
+def prepare_execution(
+    owner, has_replicas, physical_map, w1, w2, *, direct_home=False, peer_home_weights=None, dense_x_relay=False
+):
+    if dense_x_relay:
+        # The online planner fills physical_map after allocation. Restore only
+        # the mapped slots on the caller stream once the plan is admitted.
+        w1e, w2e = owner._get_shared_execution_weights(w1, w2, compact=True)
+        return w1e, w2e, None, None
     slots, home = owner.physical_slots, owner.home_experts
     ready = descriptor = None
     if slots == home:
@@ -58,11 +65,14 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
                 w2,
                 direct_home=call.direct_home,
                 peer_home_weights=call.peer_home_weights,
+                dense_x_relay=call.dense_x_relay,
             )
         except Exception as failure:
             error = str(failure)
         collective_check(owner.group, "balanced execution buffers", error)
     execution_w1, execution_w2, ready, descriptor = execution
+    if call.dense_x_relay and call.has_replicas:
+        owner._balance.restore_replica_weights(w1, w2, physical_map, execution_w1, execution_w2)
     shared = []
     if shared_weights:
         gate_up = x.new_empty((2, x.shape[0], call.shared_width or shared_weights[1].shape[-1]))
@@ -106,7 +116,7 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
         call.limit,
         call.save_type,
         False,
-        b.save_dispatched_x and not (shared and getattr(owner, "redispatch_x", True)),
+        b.save_dispatched_x and not call.dense_x_relay and not (shared and getattr(owner, "redispatch_x", True)),
         descriptor,
         shared,
         **options,
@@ -182,6 +192,11 @@ class BalancedBF16Function(torch.autograd.Function):
             owner, native, call, physical_ids, physical_map, x, p, w1, w2, out, shared_weights
         )
         dispatch = x if len(shared) == 5 and getattr(owner, "redispatch_x", True) else result.dispatch_output
+        if call.dense_x_relay:
+            # The input view belongs to a reusable buffer. A subsequent layer
+            # may overwrite it before the first layer's backward.
+            dispatch = x.detach().clone(memory_format=torch.contiguous_format)
+            call = replace(call, execution=None)
         if call.provider is not None:
             ctx.weight_shapes = tuple(t.shape for t in (w1, w2, *shared[1:3]))
             # Retain the autograd edges, but never pin or version-check overwritten slots.
@@ -268,6 +283,7 @@ class BalancedBF16Function(torch.autograd.Function):
                     call.save_type,
                     call.limit,
                     bool(shared),
+                    call.dense_x_relay,
                     call.weight_version,
                     call.fp32_weight_grad,
                 )
@@ -286,12 +302,14 @@ class BalancedBF16Function(torch.autograd.Function):
                 dispatch = ctx.rebuild(ids)
             has_replicas = call.has_replicas if call.online_plan is None else not call.online_plan.is_identity
             tile_return = has_replicas
-            in_kernel_restore = has_replicas and owner.physical_slots > owner.home_experts
+            in_kernel_restore = has_replicas and not call.dense_x_relay and owner.physical_slots > owner.home_experts
             compact = call.direct_home and owner.physical_slots > owner.home_experts
             execution_w1, execution_w2 = owner._get_shared_execution_weights(_w1, _w2, compact=compact)
             if owner.physical_slots > owner.home_experts and not compact:
                 execution_w1[: owner.home_experts].copy_(_w1)
                 execution_w2[: owner.home_experts].copy_(_w2)
+            if has_replicas and not in_kernel_restore:
+                owner._balance.restore_replica_weights(_w1, _w2, physical_map, execution_w1, execution_w2)
             tile_args = (physical_map, owner._balance.base_offset, owner.home_experts) if tile_return else ()
             destinations = getattr(call, "weight_grad_out", None) or ()
             routed_destinations = destinations[:2]
@@ -299,6 +317,8 @@ class BalancedBF16Function(torch.autograd.Function):
             dw_dtype = torch.float32 if call.fp32_weight_grad else torch.bfloat16
             shared_grads = ()
             options = {"fp32_weight_grad": call.fp32_weight_grad}
+            if call.dense_x_relay:
+                options["source_replay"] = True
             if shared:
                 source_x, sw1, sw2, _ = shared
                 shared_grads = (

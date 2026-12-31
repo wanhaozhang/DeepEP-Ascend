@@ -137,6 +137,8 @@ PYBIND11_MODULE(_C, module)
              py::arg("rank_prefix") = false, py::arg("integrated_admission") = false,
              py::arg("trap_on_failure") = false)
 #if DEEPEP_MEGAMOE_BUILD_BF16_TRAIN
+        .def("restore_replica_weights", &BalancePlan::restore_replica_weights, py::arg("weight1"), py::arg("weight2"),
+             py::arg("physical_to_logical"), py::arg("output1"), py::arg("output2"))
         .def("make_forward_descriptor",
              py::overload_cast<torch::Tensor, torch::Tensor, bool, c10::optional<torch::Tensor>>(
                  &BalancePlan::make_forward_descriptor),

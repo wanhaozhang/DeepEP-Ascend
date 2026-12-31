@@ -44,6 +44,7 @@ class _BalancedCall:
     online_plan: object = None
     peer_home_weights: object = None
     rank_launch: tuple | None = None
+    dense_x_relay: bool = False
     weight_grad_out: tuple | None = None
     provider: object = None
     weight_version: int | None = None
@@ -86,6 +87,39 @@ def _check_destinations(destinations, inputs):
             if begin < hi and lo < end:
                 raise ValueError("weight_grad_out must not overlap another operand")
         spans.append((begin, end))
+
+
+def _dense_x_relay_env():
+    raw = os.environ.get("DEEPEP_MEGAMOE_DENSE_X_RELAY", "off").strip().lower()
+    if raw in ("", "0", "off", "false"):
+        return False
+    if raw in ("1", "on", "true", "x"):
+        return True
+    raise ValueError("DEEPEP_MEGAMOE_DENSE_X_RELAY must be off/0 or on/1/x")
+
+
+def _dense_x_relay_enabled(owner, bs, online_rank, peer_home_weights):
+    """Schedule 0 with preloaded replicas, matching the native DenseXRelayPipe shape."""
+    b = owner._buffer
+    return (
+        online_rank
+        and getattr(owner, "_dense_x_relay", False)
+        and b.ranks_per_node == 8
+        and not getattr(owner, "_k3_situ", False)
+        and owner.planner == "moonep_rank_proportional"
+        and owner.world_size == 64
+        and owner.home_experts == owner.replica_slots == 8
+        and bs == 8192
+        and owner.hidden == owner.intermediate_hidden == 1536
+        and owner.num_topk == 16
+        and owner.gmm1_save_type == "none"
+        and owner.gradient_return == "tile"
+        and not owner.fuse_shared_and_redispatch
+        and peer_home_weights is None
+        and b.save_dispatched_x
+        and b._udma_stages == 31
+        and not getattr(b, "_replica_weight_udma", False)
+    )
 
 
 def _gather(group, value, stage):
@@ -229,9 +263,11 @@ class BalancedBF16Buffer(api.SymmBuffer):
                 raise ValueError("gmm1_save_type must be bf16, mxfp8, or none")
             if type(async_dispatch) is not bool:
                 raise TypeError("async_dispatch must be bool")
+            self._dense_x_relay = _dense_x_relay_env()
         except (TypeError, ValueError) as failure:
             error = str(failure)
         signature = (
+            getattr(self, "_dense_x_relay", False),
             num_experts,
             num_max_tokens_per_rank,
             num_topk,
@@ -795,7 +831,8 @@ def balanced_bf16_mega_moe(
         online_rank = rank_mode and plan is None
         b._runtime.use_bf16_caller_stream()
         save_type = owner.gmm1_save_type if gradients else "none"
-        call_key = (signature, online_rank, owner.planner)
+        dense_x_relay = error is None and _dense_x_relay_enabled(owner, bs, online_rank, peer_home_weights)
+        call_key = (signature, online_rank, owner.planner, dense_x_relay)
         recompute_shared = fused and getattr(owner, "shared_gmm1_save_type", "bf16") == "none"
         direct_home = online_rank
         # Registered home weights need no host-side identity decision or publication.
@@ -820,6 +857,7 @@ def balanced_bf16_mega_moe(
                     l2_weights,
                     direct_home=direct_home,
                     peer_home_weights=peer_home_weights,
+                    dense_x_relay=dense_x_relay,
                 )
             except Exception as failure:
                 error = str(failure)
@@ -861,6 +899,7 @@ def balanced_bf16_mega_moe(
                 placement if defer_status else None,
                 peer_home_weights,
                 rank_launch,
+                dense_x_relay=dense_x_relay,
                 weight_grad_out=weight_grad_out,
                 provider=backward_weights_provider,
                 weight_version=weight_version,

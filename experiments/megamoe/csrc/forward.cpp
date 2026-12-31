@@ -461,8 +461,7 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
             if (readback->initialize(plannerStatus->numel())) planner_readback_ = std::move(readback);
         }
         rankPlanner->rank_plan(plannerInputs[0], topkIds, plannerInputs[1], plannerInputs[2], maxRecvTokens,
-                               rankProportional, false, -1, false, true, true, plannerSignature, topkWeights,
-                               rankPrefix, true, false);
+                               rankProportional, plannerSignature, topkWeights, rankPrefix, true, false);
         // Still launch MegaMoE if the event fails. Peers must enter the same
         // forward, and Python can read the status on the caller stream.
         if (!asyncPlanner && planner_readback_) statusRecorded = planner_readback_->record(stream.stream());

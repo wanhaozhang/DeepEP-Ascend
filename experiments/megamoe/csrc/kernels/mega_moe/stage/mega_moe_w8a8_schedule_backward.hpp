@@ -617,7 +617,7 @@ __aicore__ inline void FusedTrain::RecomputeGateUp(KernelGemmFor<BLayout>& gemm,
 __aicore__ inline uint32_t FusedTrain::FirstWeightJob200B(uint32_t e, bool dw1) const
 {
     const uint32_t cube = GetBlockIdx();
-    if (!DEEPEP_MEGAMOE_W8A8_ROTATE_200B || e >= a.experts) return cube;
+    if (e >= a.experts) return cube;
     const uint32_t k = (Rows(e) + 63U) / 64U;
     uint32_t order = 0;
     for (uint32_t i = 0; i < a.experts; ++i) {
@@ -630,7 +630,7 @@ __aicore__ inline uint32_t FusedTrain::FirstWeightJob200B(uint32_t e, bool dw1) 
 __aicore__ inline uint32_t FusedTrain::FirstDxDw2Job(uint32_t expert, bool dx) const
 {
     if (!a.balanceMap) return dx ? DxStart(expert) : Dw2Start(expert);
-    if (rotateCubeJobs_ && DEEPEP_MEGAMOE_W8A8_ROTATE_200B)
+    if (rotateCubeJobs_)
         return dx ? DxStart(expert) : FirstWeightJob200B(expert, false);
     const uint32_t block = GetBlockIdx();
     if (!a.flexbalFastPath || (MegaMoeTransport::W8A8StageMask(a.udmaStages) && !UsesReplicaSchedule()) ||
@@ -1506,7 +1506,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
     // Without it, the lane doing the terminal reduction also takes the pages.
     const uint32_t homes = a.experts / 2U;
     const bool pageDp = FlexPipeline(MegaMoeTransport::kFlexDp) &&
-        DEEPEP_MEGAMOE_W8A8_OVERLAP_DP && replayPerExpert &&
+        replayPerExpert &&
         workers == FlexDpPages::workers && FitsDpPage(a.ffn, a.mapStride) &&
         !DispatchBf16() && AggregatesDzDone() &&
         (gradientTiles_.sharedHomes.Any() && !ownerDp ? OwnsDxCombine() : !OwnsDxCombine());
@@ -2362,7 +2362,7 @@ __aicore__ inline bool FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
                     if (!flex) borrowDx = false;
                     RunReadyDw1Tile(!flex, flex, pending);
                 } else if (readyGrad_ || !borrowDx || !TryRunEarlyGuestDx(e, rows, weightPrefix, poll)) {
-                    if (!readyGrad_ && DEEPEP_MEGAMOE_W8A8_LOCAL_DW1 && rotateCubeJobs_ && priorityDw1_ &&
+                    if (!readyGrad_ && rotateCubeJobs_ && priorityDw1_ &&
                         !lines.Reached(ReadGmByPassDCache(ptr)) && TryRunLocalDw1(poll))
                         continue;
                     RetireBorrowedFix(credit);
@@ -3288,7 +3288,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         // G2_SEQUENCE handoff slots 0..5 require at least 6 physical expert slots
         // so slot 4 (ownerFold) and slot 5 (balanceOwner) never alias DB_SEQUENCE.
         const bool ownerDp = ownerPair && (a.backwardTransportFlags & kOwnerDp) &&
-                             DEEPEP_MEGAMOE_W8A8_OVERLAP_DP && FlexPipeline(MegaMoeTransport::kFlexDp) &&
+                             FlexPipeline(MegaMoeTransport::kFlexDp) &&
                              !DispatchBf16() && FitsDpPage(a.ffn, a.mapStride) &&
                              a.experts >= 6U && AggregatesDzDone();
         gradientTiles_.balanceOwner = ownerDp && (a.backwardTransportFlags & kOwnerBalance);
@@ -3424,7 +3424,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             }
         } else {
             // FlexBal reserves the sister lane for owner reductions and visits guests first.
-            const bool overlapDp = DEEPEP_MEGAMOE_W8A8_OVERLAP_DP && earlyOwner && OwnsDxCombine() && UsesFlexVectorPath();
+            const bool overlapDp = earlyOwner && OwnsDxCombine() && UsesFlexVectorPath();
             const auto drainDx = [&]() __aicore__ {
                 while (SendNextDx(combineExpert, combineSequence, true)) {
                 }
@@ -3679,7 +3679,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         // job. The six-lane rotation only applies to a 2+4 tile remainder.
         ownerCubeSchedule_ = UsesFlexVectorPath() && hasCachedOffsets_ &&
                              GetBlockNum() == kFlexWorkers && UsesWholeDxRows() && (readyGrad_ || !UsesUdmaDxHalves());
-        rotateCubeJobs_ = ownerCubeSchedule_ && DEEPEP_MEGAMOE_W8A8_ROTATE_200B &&
+        rotateCubeJobs_ = ownerCubeSchedule_ &&
                           FitsWeightRotation(GetBlockNum(), a.hidden, a.ffn);
         guestPipe_ = ownerCubeSchedule_ && readyGrad_ && (a.backwardTransportFlags & kGuestPipe);
         if (guestPipe_) {

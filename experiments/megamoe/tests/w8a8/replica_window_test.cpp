@@ -70,7 +70,7 @@ void CheckGetRanges(uint32_t workers, uint32_t hidden, uint32_t ffn)
     using MegaMoeBalance::ForwardReplicaGetRows;
     using MegaMoeBalance::ForwardReplicaSlice;
     const bool window = MegaMoeBalance::UseForwardReplicaWindow(workers, hidden, ffn);
-    const bool merge = window && DEEPEP_MEGAMOE_W8A8_REPLICA_COALESCE;
+    const bool merge = window;
     for (uint32_t m = 0; m < 2; ++m) {
         const uint32_t rows = m ? hidden : ffn, depth = m ? ffn : hidden;
         const uint32_t step = ForwardReplicaGetRows(workers, hidden, ffn, m);
@@ -205,14 +205,14 @@ int main()
     using MegaMoeBalance::ForwardReplicaGetRows;
     static_assert(ForwardReplicaGetRows(15, 3584, 1792, 0) == 256);
     using MegaMoeBalance::ForwardReplicaOutstanding;
-    constexpr bool window = DEEPEP_MEGAMOE_W8A8_REPLICA_WINDOW;
-    constexpr bool merge = window && DEEPEP_MEGAMOE_W8A8_REPLICA_COALESCE;
+    constexpr bool window = true;
+    constexpr bool merge = true;
     static_assert(ForwardReplicaGetRows(24, 7168, 2304, 0) == 256);
-    static_assert(ForwardReplicaGetRows(24, 7168, 2304, 1) == (merge ? 1024 : 256));
-    static_assert(ForwardReplicaGetRows(16, 7168, 2304, 1) == (merge ? 512 : 256));
-    static_assert(ForwardReplicaGetRows(32, 7168, 2304, 0) == (merge ? 512 : 256));
+    static_assert(ForwardReplicaGetRows(24, 7168, 2304, 1) == 1024);
+    static_assert(ForwardReplicaGetRows(16, 7168, 2304, 1) == 512);
+    static_assert(ForwardReplicaGetRows(32, 7168, 2304, 0) == 512);
     static_assert(ForwardReplicaGetRows(0, 3584, 1792, 1) == 256);
-    static_assert(UseForwardReplicaWindow(24, 3584, 1792) == bool(DEEPEP_MEGAMOE_W8A8_REPLICA_WINDOW));
+    static_assert(UseForwardReplicaWindow(24, 3584, 1792));
     static_assert(!UseForwardReplicaWindow(0, 3584, 1792));
     static_assert(UseForwardReplicaWindow(32, 7168, 2304) == window);
     static_assert(UseForwardReplicaWindow(32, 3584, 1536) == window);

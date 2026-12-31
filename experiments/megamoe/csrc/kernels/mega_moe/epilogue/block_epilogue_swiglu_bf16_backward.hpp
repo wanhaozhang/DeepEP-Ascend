@@ -57,14 +57,9 @@ public:
     {
         timer_ = timer;
     }
-    __aicore__ inline void SetReductionRows(uint64_t rows, bool hy4Replay = false)
+    __aicore__ inline void SetReductionRows(uint64_t rows)
     {
         reductionRows_ = rows;
-        // P1 is entered once. Avoid the occupancy search for every 128-row tile.
-        if (hy4Replay && !params_.kimiSiTU && outputF_ == 1536 && params_.savedGateUpMode == MegaMoeBF16Impl::kSaveNone) {
-            hy4Plan_ = MegaMoeBF16Impl::MakeTopkGradReductionPlan(rows, 1536U, 2U * AscendC::GetBlockNum());
-            hy4Rows_ = true;
-        }
     }
     __aicore__ inline uint32_t SavedMode() const
     {
@@ -149,10 +144,7 @@ public:
         // Stage adjacent routes together; each row keeps its own reduction tree.
         constexpr uint32_t kResultBytes = MegaMoeBF16Impl::kWholeRowTopkResultBytes;
         const uint32_t bytesPerRow = rowBytes * 3U + static_cast<uint32_t>(f) * sizeof(float);
-        uint32_t batchRows = MegaMoeBF16Impl::TopkGradBatchRows(f);
-        static_assert(14U * 1536U * 10U + kResultBytes <= kWeightOffset,
-                      "HY4 row scratch overlaps the router coefficients");
-        if (hy4Rows_) batchRows = 14U;
+        const uint32_t batchRows = MegaMoeBF16Impl::TopkGradBatchRows(f);
         const uint32_t inputBytes = rowBytes * batchRows;
         AscendC::LocalTensor<bfloat16_t> d{AscendC::TPosition::VECIN, 0, f * batchRows};
         AscendC::LocalTensor<bfloat16_t> g{AscendC::TPosition::VECIN, inputBytes, f * batchRows};
@@ -163,7 +155,7 @@ public:
         AscendC::GlobalTensor<bfloat16_t> dhp;
         dhp.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(dHpBase));
         // Keep the tensor reduction plan tied to all AIV lanes; work ownership is independent.
-        const auto plan = hy4Rows_ ? hy4Plan_ :
+        const auto plan =
             MegaMoeBF16Impl::MakeTopkGradReductionPlan(reductionRows_, f, 2U * AscendC::GetBlockNum());
         const uint32_t width = plan.width;
         const uint16_t parts = f / width;
@@ -173,14 +165,7 @@ public:
             ++folds;
         }
         const uint16_t tailParts = parts - mainParts;
-        uint32_t begin = readerIndex * batchRows, end = rows, step = readers * batchRows;
-        if (hy4Rows_) {
-            // Each owner receives floor or ceil rows/readers. Row-local FP32
-            // operations and the dP reduction plan keep the original order.
-            begin = rows * readerIndex / readers;
-            end = rows * (readerIndex + 1U) / readers;
-            step = batchRows;
-        }
+        const uint32_t begin = readerIndex * batchRows, end = rows, step = readers * batchRows;
         for (uint32_t row = begin; row < end; row += step) {
             const uint32_t take = end - row < batchRows ? end - row : batchRows;
             // Retire the previous dP write before reusing the batch buffers.
@@ -1399,8 +1384,6 @@ private:
     AscendC::GlobalTensor<float> dpPartialsGm_;
     AscendC::GlobalTensor<TopkWeightT> packedTopkWeightsGm_;
     uint64_t reductionRows_{0};
-    MegaMoeBF16Impl::TopkGradReductionPlan hy4Plan_{};
-    bool hy4Rows_ = false;
     int64_t rowBase_{0};
     Params params_{};
     int64_t outputN_{0};

@@ -266,8 +266,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
                                         const std::vector<torch::Tensor>& shared, bool dispatch_bf16,
                                         uint32_t udma_stages, c10::optional<MegaMoeBalance::ReplicaDescriptor> replica,
                                         const std::vector<torch::Tensor>& home, bf16::BalancePlan* planner,
-                                        const std::vector<torch::Tensor>& plannerInputs, bool proportional,
-                                        bool fixedOwner)
+                                        const std::vector<torch::Tensor>& plannerInputs, bool proportional)
 {
     TORCH_CHECK(planner ? plannerInputs.size() == 3 && replica && !home.empty() : plannerInputs.empty(),
                 "A fused rank launch requires logical IDs, mapping, workspace and direct home operands");
@@ -347,8 +346,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     replicaLaunch.words[MegaMoeBalance::kForwardWeightSlotBase] = e - slots;
     deepep::megamoe::bench::AlignLaunch(stream.stream());
     if (planner)
-        planner->rank_plan(plannerInputs[0], ids, plannerInputs[1], plannerInputs[2], capacity,
-                           proportional, fixedOwner);
+        planner->rank_plan(plannerInputs[0], ids, plannerInputs[1], plannerInputs[2], capacity, proportional);
     mega_moe_w8a8_training_forward_do(
         platform_.block_dim, platform_.ub, stream.stream(), ptr(context_), ptr(x), nullptr, ptr(ids), ptr(p), ptr(w1),
         ptr(w2), ptr(s1), ptr(s2), ptr(out), ptr(saved.counts), ptr(workspace_), ptr(saved.dispatch),

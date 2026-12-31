@@ -25,7 +25,7 @@ void CheckWeightRotation()
     static_assert(!FitsWeightRotation(32, 6144, 2048));
     static_assert(!FitsWeightRotation(32, 3584, 1920));
     static_assert(!FitsWeightRotation(16, 3584, 1792));
-    // Verify generalized WeightStartForShape bijectively covers all tiles for DS Pro (rem=16), P1 (rem=24), Flash (rem=20).
+    // Verify generalized WeightStartForShape bijectively covers all tiles for non-zero remainders (rem=16, 20, 24).
     for (uint32_t dw2Tiles : {336U, 280U, 180U}) {
         const uint32_t rem = dw2Tiles % 32U;
         for (uint32_t order = 0; order < 16; ++order) {

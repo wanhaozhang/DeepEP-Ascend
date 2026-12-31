@@ -2,10 +2,6 @@
 #pragma once
 #include <cstdint>
 
-#ifndef DEEPEP_MEGAMOE_W8A8_EP32_HOME_ROWS
-#define DEEPEP_MEGAMOE_W8A8_EP32_HOME_ROWS 256
-#endif
-
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
 #define MEGAMOE_SMALL_HD __host_aicore__
 #else
@@ -17,7 +13,7 @@ namespace MegaMoeBalance {
 // (world > 8, divisible by 8) across arbitrary (home, H, F, M, K) geometries.
 // The limit bounds the *sum* retained by one owner, capped by both receive
 // slack (capacity - m * k) and a small fraction (~1.56%) of average rank load.
-constexpr int32_t kHomeRows = DEEPEP_MEGAMOE_W8A8_EP32_HOME_ROWS;
+constexpr int32_t kHomeRows = 256;
 static_assert(kHomeRows >= 0 && kHomeRows <= 256, "home budget exceeds one row group");
 
 inline constexpr int32_t HomeRowBudget(int world, int home, int hidden, int ffn, int64_t m, int64_t k,

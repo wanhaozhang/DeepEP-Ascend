@@ -3,16 +3,6 @@
 
 #include <cstdint>
 
-#ifndef DEEPEP_MEGAMOE_W8A8_OVERLAP_DP
-#define DEEPEP_MEGAMOE_W8A8_OVERLAP_DP 1
-#endif
-#ifndef DEEPEP_MEGAMOE_W8A8_GROUPED_DP
-#define DEEPEP_MEGAMOE_W8A8_GROUPED_DP 1
-#endif
-#ifndef DEEPEP_MEGAMOE_W8A8_DZ_128
-#define DEEPEP_MEGAMOE_W8A8_DZ_128 1
-#endif
-
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
 #define MEGAMOE_VECTOR_PIPE_HD __host_aicore__
 #else
@@ -57,8 +47,7 @@ struct GroupedDpUb {
 
     MEGAMOE_VECTOR_PIPE_HD static constexpr bool Supports(uint32_t width, uint32_t stripesPerGroup)
     {
-        return DEEPEP_MEGAMOE_W8A8_GROUPED_DP &&
-               (width == 128 || width == 256 || width == 448 || width == 896) && width * stripesPerGroup == 1792;
+        return (width == 128 || width == 256 || width == 448 || width == 896) && width * stripesPerGroup == 1792;
     }
 };
 static_assert(GroupedDpUb::scratch + 2U * GroupedDpUb::maxTailBank + 33U * 32U + 256U <=
@@ -330,7 +319,7 @@ static_assert(FlexDpPages::rows % (2U * OwnerDpTail::step) == 0);
 
 MEGAMOE_VECTOR_PIPE_HD constexpr bool FullDzTokenTile(uint32_t rows, uint32_t columns)
 {
-    return DEEPEP_MEGAMOE_W8A8_DZ_128 && rows == 128 && columns == 256;
+    return rows == 128 && columns == 256;
 }
 
 // A band never spans the Gate / Up boundary. The combined stream uses

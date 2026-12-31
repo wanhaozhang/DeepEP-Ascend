@@ -139,8 +139,7 @@ if(build_bf16_train)
         mega_moe_bf16_forward_bf16_none
         mega_moe_bf16_forward_bf16_mxfp8
         mega_moe_bf16_backward
-        mega_moe_bf16_backward_bf16
-        mega_moe_balance)
+        mega_moe_bf16_backward_bf16)
     list(APPEND megamoe_host_sources csrc/plan_bf16.cpp csrc/forward.cpp csrc/backward.cpp)
 endif()
 

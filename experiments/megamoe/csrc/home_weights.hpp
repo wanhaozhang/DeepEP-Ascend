@@ -12,7 +12,6 @@ inline void BindHomeWeights(MegaMoeBf16TilingData& tiling, const std::vector<tor
                             const torch::Tensor& w1, const torch::Tensor& w2, bool compactReplicaWeights = false)
 {
     if (weights.empty()) {
-        tiling.hy4RelayBase = 0;
         TORCH_CHECK(!compactReplicaWeights, "compact replica weights require home_weights");
         return;
     }

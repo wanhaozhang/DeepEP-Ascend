@@ -4,10 +4,6 @@
 #include "mega_moe_w8a8_backward_params.hpp"
 #include "mega_moe_w8a8_dz_ready.hpp"
 
-#ifndef DEEPEP_MEGAMOE_W8A8_SPLIT_DW2_READY
-#define DEEPEP_MEGAMOE_W8A8_SPLIT_DW2_READY 1
-#endif
-
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
 #define MEGAMOE_DW2_READY_HD __host_aicore__
 #else
@@ -86,7 +82,7 @@ MEGAMOE_DW2_READY_HD constexpr ProducerReadyLines Dw2CubeDzLines(const TrainPara
 {
     // A single aggregate is produced for every physical slot, regardless
     // of the number of source ranks or the weight gradient output dtype.
-    if (DEEPEP_MEGAMOE_W8A8_SPLIT_DW2_READY && flexVectorPath && aggregate &&
+    if (flexVectorPath && aggregate &&
         vectors == 2U * kFlexWorkers && expert < a.experts)
         return DzDoneLines(true, vectors);
     return Dw2DzDoneLines(expert, aggregate, vectors);

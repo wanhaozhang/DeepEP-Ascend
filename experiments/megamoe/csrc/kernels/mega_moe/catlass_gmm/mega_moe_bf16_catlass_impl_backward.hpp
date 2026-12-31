@@ -761,8 +761,7 @@ __aicore__ inline void GMM1GradCombineGM(BackwardGroupMatmulParam<RowMajor, Weig
                 // All dX source rows are immutable until this band retires.
                 // Queue distinct peers first, then drain only peers touched by this worker.
                 const auto& tiling = *params.tilingData;
-                const bool deferDx = MegaMoeImpl::K3Bf16Transport(tiling) ||
-                    MegaMoeBF16Impl::UseEp32Bf16BackwardBandDrain(tiling, mm.blockNum);
+                const bool deferDx = MegaMoeBF16Impl::UseEp32Bf16BackwardBandDrain(tiling, mm.blockNum);
                 MegaMoeImpl::ForwardCombinePendingPeers dxPeers{};
                 const auto band = MegaMoeImpl::GetBalancedTokenRange(m, mm.blockIdx, mm.blockNum);
                 MegaMoeTrainTimerPassiveScope timer(addr.timer, MegaMoeTrainTimer::AIV_BW_COMBINE, expertIdx,

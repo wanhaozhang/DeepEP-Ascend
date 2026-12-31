@@ -428,8 +428,7 @@ private:
             hasCachedOffsets_ = true;
             // Common to Cube and both Vector lanes. Do not gate this on
             // ownerCubeSchedule_, which is only set on Cube after dispatch.
-            readyGrad_ = DEEPEP_MEGAMOE_W8A8_SPLIT_DW2_READY &&
-                         FlexPipeline(MegaMoeTransport::kFlexGrad) &&
+            readyGrad_ = FlexPipeline(MegaMoeTransport::kFlexGrad) &&
                          FitsReadyQueue(GetBlockNum(), a.experts, a.hidden, a.ffn) &&
                          UsesWholeDxRows();
             if (readyGrad_) {
@@ -794,7 +793,7 @@ private:
     }
     __aicore__ inline bool OwnerDxOrder(uint32_t e, uint32_t rows) const
     {
-        return DEEPEP_MEGAMOE_W8A8_OWNER_DX && ownerCubeSchedule_ && rows >= 4096U &&
+        return ownerCubeSchedule_ && rows >= 4096U &&
                e < a.experts / 2 && gradientTiles_.SharedHome(e);
     }
     __aicore__ inline bool TryRunEarlyGuestDx(uint32_t e, uint32_t rows, uint32_t& weightPrefix,

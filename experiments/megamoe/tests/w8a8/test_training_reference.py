@@ -59,7 +59,7 @@ def test_runner_legacy_wheel_fallback_does_not_mask_missing_selected_abi(monkeyp
 
 
 def test_grouped_timings_pair_backward_scopes_with_their_forward_microbatch():
-    from experiments.megamoe.tests.w8a8.flexbal_grouped_timing import record_group_samples
+    from experiments.megamoe.tests.w8a8.grouped_timing import record_group_samples
 
     samples = defaultdict(list)
     for base in (0, 100):

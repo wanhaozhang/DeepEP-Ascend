@@ -1923,10 +1923,8 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
         AscendC::LocalTensor<int32_t> quota_ub =
             resource.ubBuf.template GetBufferByByte<int32_t>(static_cast<uint32_t>(s_alloc_bytes));
 
-        // A non-aligned owner segment shares a destination cache line with
-        // its neighbor. Serialize those writes when home is not a full block.
-        const int32_t ownerCores = epn % (32 / kInt32Bytes) == 0 ? core_num : 1;
-        for (int32_t owner = core_idx; core_idx < ownerCores && owner < R; owner += ownerCores) {
+        const auto owners = MegaMoeBalance::OwnerAllocationSlice(R, epn, core_num, core_idx, rank_prefix);
+        for (int32_t owner = owners.first; owner < owners.end; owner += owners.step) {
             const int32_t expert_base = owner * epn;
             const int32_t owner_row_offset = owner * s_alloc_row_elems;
 
@@ -2071,7 +2069,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
                 expert_base,
                 static_cast<int32_t>(cumsum_thread_count));
         }
-        if (core_idx < ownerCores && core_idx < R) {
+        if (owners.first < owners.end) {
             AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
             CleanAndFencePlannerCache();

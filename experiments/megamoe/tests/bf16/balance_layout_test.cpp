@@ -139,9 +139,48 @@ static void CheckRankRouteSlices()
     }
 }
 
+static void CheckOwnerSlices(int world, int home, int cores, bool prefix)
+{
+    using namespace MegaMoeBalance;
+    const int stride = RankExpertStride(world, home);
+    const RankWorkspace ws(stride, world);
+    assert(stride % 8 == 0 && ws.alloc % 8 == 0 && ws.boundaries % 8 == 0);
+    int writer[kMaxWorld]{};
+    for (int lane = 0; lane < cores; ++lane) {
+        const auto s = OwnerAllocationSlice(world, home, cores, lane, prefix);
+        assert(s.first >= 0 && s.end <= world && s.step > 0);
+        for (int i = s.first; i < s.end; i += s.step) {
+            assert(!writer[i]);
+            writer[i] = lane + 1;
+        }
+    }
+    for (int i = 0; i < world; ++i) {
+        assert(writer[i]);
+        if (home % 8 == 0) {
+            assert(writer[i] == i % cores + 1);
+        } else if (prefix) {
+            assert(writer[i] == 1);
+        }
+        if (i && writer[i] != writer[i - 1]) {
+            assert((ws.alloc + i * home) % 8 == 0);
+            assert((ws.boundaries + i * home * world) % 8 == 0);
+        }
+    }
+}
+
 int main()
 {
     CheckRankRouteSlices();
+    static_assert(MegaMoeBalance::OwnerAllocationSlice(64, 9, 32, 7, false).first == 56);
+    static_assert(MegaMoeBalance::OwnerAllocationSlice(8, 4, 32, 3, false).first == 6);
+    for (int home = 1; home <= int(MegaMoeBalance::kMaxHomeExperts); ++home) {
+        for (int cores : {1, 3, 7, 8, 32, 56}) {
+            CheckOwnerSlices(8, home, cores, true);
+            for (int world = 2; world <= int(MegaMoeBalance::kMaxWorld); ++world) {
+                CheckOwnerSlices(world, home, cores, false);
+            }
+        }
+    }
     CheckOwnerRotation();
     static_assert(MegaMoeBalance::kForwardDescriptorWords == 10);
     static_assert(MegaMoeBalance::kRankWindowBytes == 3648);

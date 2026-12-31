@@ -83,6 +83,24 @@ constexpr int RankExpertStride(int world, int home)
     return (world * home + 7) / 8 * 8;
 }
 
+struct RankOwnerSlice {
+    int first, end, step;
+};
+
+// Keep the cyclic schedule for aligned owners and the original EP8 prefix schedule.
+// Otherwise split each padded allocation row at whole owner and 32-byte block
+// boundaries. The transposed prefix offsets multiply those boundaries by world.
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#endif
+constexpr RankOwnerSlice OwnerAllocationSlice(int world, int home, int cores, int lane, bool rankPrefix)
+{
+    if (home % 8 == 0) return {lane, world, cores};
+    const int span = rankPrefix ? world : RankRouteSlice(world * home, cores, home) / home;
+    const int first = lane * span;
+    return {first, first + span < world ? first + span : world, 1};
+}
+
 // The allocation matrix only initializes logical expert columns. Keep the
 // padded row stride for addressing, never for distributing quota work.
 struct RankQuotaSlice {

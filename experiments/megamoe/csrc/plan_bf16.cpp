@@ -373,7 +373,7 @@ BF16Plan::BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, t
       udma_stages_(udma_stages),
       udma_qps_(udma_qps)
 {
-    const uint32_t stage_bits = udma_stages & ~MegaMoeTransport::kSparseQpMask;
+    const uint32_t stage_bits = udma_stages;
     TORCH_CHECK(stage_bits <= 31U && (!stage_bits || udma_qps > 0U) &&
                     (weight_before_gmm2 || (stage_bits & ~3U) == 0U),
                 "invalid BF16 transport");

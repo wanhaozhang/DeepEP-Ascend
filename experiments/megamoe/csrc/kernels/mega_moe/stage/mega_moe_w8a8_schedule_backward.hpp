@@ -310,45 +310,6 @@ __aicore__ inline void FusedTrain::ForEachExpertPeerRange(uint32_t expert, uint3
             return uint32_t(I32(a.maps, uint64_t(base + index) * a.mapStride));
         });
     };
-#ifdef DEEPEP_MEGAMOE_UDMA
-    const uint32_t sparseLanes = MegaMoeTransport::SparseQpLanes(a.udmaStages);
-    if (sparseLanes > 0U &&
-        (a.udmaStages & (Dy ? MegaMoeTransport::BackwardDispatch : MegaMoeTransport::BackwardRedispatch)) &&
-        MegaMoeUdmaPlan::SparseActive(workers, sparseLanes)) {
-        const uint32_t qp = BackwardUdmaQueue();
-        // Invert the XOR permutation once per full node for remote GETs.
-        if (a.ranksPerNode == 8U && a.world % 8U == 0U) {
-            for (uint32_t node = 0; node < a.world; node += 8U) {
-                const auto group = MegaMoeUdmaPlan::SparsePeerQuartet(a.rank, node, a.ranksPerNode);
-                const auto peer = node + (group ^ (qp >> 2U));
-                if (peer == a.rank) continue;
-                const auto range = span(peer);
-                const auto sub = MegaMoeImpl::GetBalancedTokenRange(range.end - range.begin, qp & 3U, sparseLanes);
-                if (sub.count) visit(peer, range.begin + sub.start, range.begin + sub.start + sub.count);
-            }
-            // Self copies use MTE and can overlap a prefetched remote window on every worker.
-            const auto self = span(a.rank);
-            const auto local = MegaMoeImpl::GetBalancedTokenRange(self.end - self.begin, worker, workers);
-            if (local.count) visit(a.rank, self.begin + local.start, self.begin + local.start + local.count);
-            return;
-        }
-        for (uint32_t peer = 0U; peer < a.world; ++peer) {
-            const bool useUdma = MegaMoeUdmaPlan::UseUdmaForPeer(a.rank, peer, a.world, a.ranksPerNode, sparseLanes);
-            uint32_t lane = 0U;
-            if (useUdma &&
-                !MegaMoeUdmaPlan::TokenPeerLane(a.rank, peer, qp, a.world, a.ranksPerNode, workers, sparseLanes, lane)) {
-                continue;
-            }
-            const auto primary = span(peer);
-            const uint32_t n = primary.end - primary.begin;
-            if (!n) continue;
-            const auto sub = useUdma ? MegaMoeImpl::GetBalancedTokenRange(n, lane, sparseLanes)
-                                     : MegaMoeImpl::GetBalancedTokenRange(n, worker, workers);
-            if (sub.count) visit(peer, primary.begin + sub.start, primary.begin + sub.start + sub.count);
-        }
-        return;
-    }
-#endif
     for (uint32_t task = worker; task < a.world * parts; task += workers) {
         const uint32_t home = task / parts, member = task % parts;
         const auto primary = span(home);
@@ -475,46 +436,7 @@ __aicore__ inline uint32_t FusedTrain::DispatchTiles(uint32_t firstVisit, uint32
                 transfer(row, first, band.count, remote);
             };
 #ifdef DEEPEP_MEGAMOE_UDMA
-            const uint32_t dySparseLanes = MegaMoeTransport::SparseQpLanes(a.udmaStages);
-            const bool dySparse = dySparseLanes > 0U &&
-                                  (a.udmaStages & MegaMoeTransport::BackwardDispatch) != 0U &&
-                                  MegaMoeUdmaPlan::SparseActive(workers, dySparseLanes);
-            if (dySparse) {
-                // Pre-collect only this worker's owned peer ranges (O(log M) binary search,
-                // zero per-row GM bypass reads), then issue transfers in exact GMM tile order.
-                struct OwnedDySpan {
-                    uint32_t first;
-                    uint32_t last;
-                    bool useUdma;
-                };
-                constexpr uint32_t kMaxOwnedSpans = 64U;
-                OwnedDySpan ownedSpans[kMaxOwnedSpans];
-                uint32_t ownedCount = 0U;
-                auto flushSpans = [&]() __aicore__ {
-                    if (!ownedCount) return;
-                    for (uint32_t tileVisit = 0U; tileVisit < plan.tiles; ++tileVisit) {
-                        const uint32_t tile = (plan.pivot + plan.TileOffset(tileVisit)) % plan.tiles;
-                        const uint32_t row = tile * plan.tileM;
-                        const uint32_t tileEnd = m - row < plan.tileM ? m : row + plan.tileM;
-                        for (uint32_t k = 0U; k < ownedCount; ++k) {
-                            const auto& s = ownedSpans[k];
-                            if (s.last <= row || s.first >= tileEnd) continue;
-                            const uint32_t from = row > s.first ? row : s.first;
-                            const uint32_t to = tileEnd < s.last ? tileEnd : s.last;
-                            transfer(row, from, to - from, s.useUdma);
-                        }
-                    }
-                    ownedCount = 0U;
-                };
-                ForEachExpertPeerRange<true>(e, firstTask, workers,
-                    [&](uint32_t source, uint32_t first, uint32_t last) __aicore__ {
-                        if (ownedCount == kMaxOwnedSpans) flushSpans();
-                        ownedSpans[ownedCount++] = OwnedDySpan{
-                            first, last,
-                            MegaMoeUdmaPlan::UseUdmaForPeer(a.rank, source, a.world, a.ranksPerNode, dySparseLanes)};
-                    });
-                flushSpans();
-            } else if (qpPlan) {
+            if (qpPlan) {
                 const uint32_t nodeFirst = a.rank / a.ranksPerNode * a.ranksPerNode;
                 const uint32_t localBegin = SourceRow(e, nodeFirst);
                 const uint32_t localEnd = SourceRow(e, nodeFirst + a.ranksPerNode);
@@ -550,9 +472,6 @@ __aicore__ inline uint32_t FusedTrain::DispatchTiles(uint32_t firstVisit, uint32
                     transferBand(row, first, count, 0U, 1U);
                 });
             } else
-#else
-            constexpr uint32_t dySparseLanes = 0U;
-            constexpr bool dySparse = false;
 #endif
             if (a.world <= workers) {
                 ForEachExpertPeerRange<true>(e, firstTask, workers,
@@ -570,8 +489,7 @@ __aicore__ inline uint32_t FusedTrain::DispatchTiles(uint32_t firstVisit, uint32
                         const uint32_t row = tile * plan.tileM;
                         const uint32_t from = row > first ? row : first;
                         const uint32_t to = last - row < plan.tileM ? last : row + plan.tileM;
-                        transfer(row, from, to - from,
-                                 MegaMoeUdmaPlan::UseUdmaForPeer(a.rank, source, a.world, a.ranksPerNode, dySparseLanes));
+                        transfer(row, from, to - from, source != a.rank);
                     }
                 });
             } else {
@@ -585,11 +503,9 @@ __aicore__ inline uint32_t FusedTrain::DispatchTiles(uint32_t firstVisit, uint32
             precedingTiles += plan.tiles;
         } else {
             MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIV_BW_DISPATCH, e, 0, m);
-            const uint32_t dyLanes = MegaMoeTransport::SparseQpLanes(a.udmaStages);
             ForEachExpertPeerRange<true>(e, firstTask, workers,
                 [&](uint32_t source, uint32_t first, uint32_t last) __aicore__ {
-                    DispatchDy(e, first, last - first, ping,
-                               MegaMoeUdmaPlan::UseUdmaForPeer(a.rank, source, a.world, a.ranksPerNode, dyLanes));
+                    DispatchDy(e, first, last - first, ping, source != a.rank);
                 });
             PublishFlag(DISPATCH_EXPERT_DONE, e, worker, 1);
         }
@@ -1047,12 +963,6 @@ __aicore__ inline bool FusedTrain::SendFlexDxGroup(uint32_t expert, uint32_t row
     const uint32_t worker = VCore() / 2U;
     const int32_t columns = a.hidden / 256U;
     const auto bandFor = [&](uint32_t tile, uint32_t extent) __aicore__ {
-        // SendDxRows partitions each sparse peer exactly once, including FP32 owner GETs.
-        const uint32_t dxSparseLanes = MegaMoeTransport::SparseQpLanes(a.udmaStages);
-        if (dxSparseLanes > 0U && (a.udmaStages & MegaMoeTransport::BackwardCombine) != 0U &&
-            MegaMoeUdmaPlan::SparseActive(GetBlockNum(), dxSparseLanes)) {
-            return MegaMoeImpl::WorkRange{0U, extent};
-        }
         // Only full groups alternate. A partial group keeps all 32 workers
         // and does not consume a turn in the next expert's rotation.
         if (UsesDxTeam16() && extent == 256U) {
@@ -1132,11 +1042,7 @@ __aicore__ inline bool FusedTrain::SendNextDxRowGroup(uint32_t& visit, uint32_t&
 #endif
         const uint32_t row = tile * 256U;
         const uint32_t rows = m - row < 256 ? m - row : 256;
-        const uint32_t dxSparseLanes = MegaMoeTransport::SparseQpLanes(a.udmaStages);
-        const bool dxSparse = dxSparseLanes > 0U && (a.udmaStages & MegaMoeTransport::BackwardCombine) != 0U &&
-                              MegaMoeUdmaPlan::SparseActive(GetBlockNum(), dxSparseLanes);
-        const auto band = dxSparse ? MegaMoeImpl::WorkRange{0U, rows}
-                                   : MegaMoeImpl::GetBalancedTokenRange(rows, worker, GetBlockNum());
+        const auto band = MegaMoeImpl::GetBalancedTokenRange(rows, worker, GetBlockNum());
         if (band.count) {
             auto* counters = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, expert, tile));
             // Both ready halves, a single ready half and the ordinary full row
@@ -1636,8 +1542,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
         DataSyncBarrier<MemDsbT::ALL>();
         gradientTiles_.StartDrain(live, worker, workers, Addr(a.dw1), Addr(a.dw2), true);
         if (a.backwardTransportFlags & kOwnerGetMask) {
-            gradientTiles_.BindUdma(Addr(a.ownerDwScratch), worker, workers, kOwnerGetLanes,
-                                    MegaMoeTransport::SparseQpSpec(a.udmaStages));
+            gradientTiles_.BindUdma(Addr(a.ownerDwScratch), worker, workers, kOwnerGetLanes);
         }
         if (ownerDp && (a.backwardTransportFlags & kGradFirst) && hasCachedOffsets_) {
             gradFirstBegin = OwnerGradTail::First(homes, cachedOffsets_, gradientTiles_.sharedHomes.bits[0],
@@ -3038,27 +2943,15 @@ __aicore__ inline void FusedTrain::SubmitBackwardReplicaGet(uint32_t matrix, uin
     PipeBarrier<PIPE_ALL>();
     LocalTensor<uint8_t> wqe{TPosition::VECIN, 0, 512};
     auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr());
-    const uint32_t sparseSpec = MegaMoeTransport::SparseQpSpec(a.udmaStages);
-    const uint32_t totalQps = GetBlockNum() + weightWorkers;
     for (uint32_t slot = home; slot < slots; ++slot) {
         if (!matrix && (w1MteSlots_ & (1U << (slot - home)))) continue;
         const int32_t expert = I32(a.balanceMap, uint64_t(a.rank) * slots + slot);
         if (expert < 0) continue;
         const uint32_t owner = static_cast<uint32_t>(expert) / home;
-        const bool useUdma = MegaMoeUdmaPlan::UseUdmaForPeer(a.rank, owner, a.world, a.ranksPerNode, sparseSpec);
-        uint32_t activeWorker = worker, activeWorkers = weightWorkers;
-        if (sparseSpec > 0U && useUdma) {
-            uint32_t lane = 0U;
-            if (!MegaMoeUdmaPlan::WeightPeerLane(a.rank, owner, qp, a.world, a.ranksPerNode,
-                                                 GetBlockNum(), totalQps, sparseSpec, lane)) {
-                continue;
-            }
-            activeWorker = lane;
-            activeWorkers = MegaMoeUdmaPlan::SparseWeightLanes(sparseSpec);
-        }
+        const uint32_t activeWorker = worker, activeWorkers = weightWorkers;
         const auto source = replica_.WeightSource(matrix, static_cast<uint32_t>(expert), plane);
         const uint64_t dstOffset = uint64_t(slot - replica_.weightSlotBase) * plane;
-        if (!useUdma) {
+        if (owner == a.rank) {
             GM_ADDR localData = reinterpret_cast<GM_ADDR>(aclshmem_ptr(source.data, static_cast<int>(owner)));
             GM_ADDR localScale = reinterpret_cast<GM_ADDR>(aclshmem_ptr(source.scale, static_cast<int>(owner)));
             LocalTensor<uint8_t> ubBuf{TPosition::VECIN, 1024U, 32U * 1024U};
@@ -3105,9 +2998,8 @@ __aicore__ inline void FusedTrain::SubmitBackwardReplicaGet(uint32_t matrix, uin
 __aicore__ inline void FusedTrain::RetireBackwardReplicaGet(uint32_t matrix, uint32_t weightWorkers,
                                                             uint64_t& peerMaskLo, uint64_t& peerMaskHi)
 {
-    const uint32_t sparseLanes = MegaMoeTransport::SparseQpLanes(a.udmaStages);
     const bool hasPeers = (peerMaskLo != 0ULL || peerMaskHi != 0ULL);
-    if (!hasPeers && !sparseLanes) return;
+    if (!hasPeers) return;
     using namespace MegaMoeBalance;
     const uint32_t worker = VCore() / 2U;
     if (worker >= weightWorkers) return;
@@ -3314,7 +3206,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             if (shared) PrepareSharedGradientInputs();
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
             // AIV0 uses its spare queue in strict W2.T -> W1.T -> owner dW order.
-            if (w2Lo || w2Hi || (w2Workers > 0U && worker < w2Workers && MegaMoeTransport::SparseQpLanes(a.udmaStages) > 0U)) {
+            if (w2Lo || w2Hi) {
                 RetireBackwardReplicaGet(1U, w2Workers, w2Lo, w2Hi);
             }
 #endif
@@ -3325,8 +3217,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                     if (worker < bwdReplicaWeightWorkers_ || w1MteSlots_) waitReplicaSources();
                     if (worker < bwdReplicaWeightWorkers_) {
                         SubmitBackwardReplicaGet(0U, bwdReplicaWeightWorkers_, bwdW1PeersLo_, bwdW1PeersHi_);
-                        bwdW1Pending_ = (bwdW1PeersLo_ != 0ULL || bwdW1PeersHi_ != 0ULL ||
-                                         MegaMoeTransport::SparseQpLanes(a.udmaStages) > 0U);
+                        bwdW1Pending_ = (bwdW1PeersLo_ != 0ULL || bwdW1PeersHi_ != 0ULL);
                     }
                 } else
 #endif
@@ -3403,12 +3294,10 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         gradientTiles_.balanceOwner = ownerDp && (a.backwardTransportFlags & kOwnerBalance);
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
         // BindUdma checks the spare lane after the weight pulls retire.
-        // Zero permits local and remote peers on every bound lane in dense mode.
-        const uint32_t ownerSparseSpec = MegaMoeTransport::SparseQpSpec(a.udmaStages);
-        gradientTiles_.ownerNodeRanks =
-            (ownerSparseSpec == 0U && (a.backwardTransportFlags & kOwnerAllPeerGet)) ? 0U : a.ranksPerNode;
+        // Zero permits local and remote peers on every bound lane.
+        gradientTiles_.ownerNodeRanks = (a.backwardTransportFlags & kOwnerAllPeerGet) ? 0U : a.ranksPerNode;
         gradientTiles_.weightedOwnerDrain =
-            (ownerSparseSpec == 0U && (a.backwardTransportFlags & kOwnerGetMask) &&
+            ((a.backwardTransportFlags & kOwnerGetMask) &&
              gradientTiles_.fp32 && gradientTiles_.packedPartials && gradientTiles_.prefetchRemote &&
              gradientTiles_.tileCount[0] + gradientTiles_.tileCount[1] >=
                  MegaMoeBalance::GradientTiles::kWeightedOwnerMinTiles &&
@@ -3424,8 +3313,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         // This AIV0 worker has retired its weight QP before loaning it to the owner drain.
         if ((a.backwardTransportFlags & kOwnerGetMask) && VCore() % 2U == 0 && !OwnsDxCombine() &&
             a.balanceMap && replayByExpert) {
-            gradientTiles_.BindUdma(Addr(a.ownerDwScratch), VCore() / 2U, GetBlockNum(), kOwnerGetLanes,
-                                    ownerSparseSpec);
+            gradientTiles_.BindUdma(Addr(a.ownerDwScratch), VCore() / 2U, GetBlockNum(), kOwnerGetLanes);
         }
 #endif
         const bool splitOwner = a.balanceMap && gradientTiles_.sharedHomes.Any();
@@ -3696,7 +3584,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                 // core-local and assisting AIV1 cores run pipelined UDMA GET.
                 if (a.backwardTransportFlags & kOwnerGetMask) {
                     gradientTiles_.BindAssistUdma(Addr(a.ownerDwScratch), VCore() / 2U, GetBlockNum(),
-                                                  kOwnerGetLanes, BackwardUdmaQueue(), ownerSparseSpec);
+                                                  kOwnerGetLanes, BackwardUdmaQueue());
                 }
 #endif
                 gradientTiles_.StartAdaptiveAssistDrain(drain, VCore() / 2, GetBlockNum(), Addr(a.dw1), Addr(a.dw2),

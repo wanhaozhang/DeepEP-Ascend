@@ -17,9 +17,7 @@ from .api import (
     _bf16_buffer_size,
     _check_dimensions,
     _check_save_options,
-    _encode_udma_stages_with_sparse,
     _extension,
-    _resolve_megamoe_udma_sparse_lanes,
     _routed_weight_layout,
 )
 from .validation import collective_check
@@ -108,7 +106,6 @@ class W8A8Buffer(SymmBuffer):
         route_weight_before_gmm2: bool | None = None,
         route_weight_before_quant: bool = False,
         variable_token_counts: bool = False,
-        backward_dispatch_qp_weights: tuple[int, ...] | Literal["auto"] | None = None,
     ):
         import torch
         import torch.distributed as dist
@@ -133,7 +130,7 @@ class W8A8Buffer(SymmBuffer):
         if ranks_per_node is None:
             ranks_per_node = min(size, 8) if size <= 8 or size % 8 == 0 else 0
         stages = (forward_dispatch, forward_combine, backward_redispatch, backward_dispatch, backward_combine)
-        udma_stages = token_qps = udma_qps = udma_sparse_lanes = 0
+        udma_stages = token_qps = udma_qps = 0
         if gmm1_save_type is None:
             gmm1_save_type = "bf16"
         error = None
@@ -305,9 +302,6 @@ class W8A8Buffer(SymmBuffer):
                 # ACLSHMEM_MAX_QP_NUM in the pinned Ascend 950 SDK is 56.
                 # Preserve every original token QP and use spare IDs for forward weights.
                 udma_qps = max(udma_qps, min(2 * udma_qps, 56))
-            udma_sparse_lanes = (
-                _resolve_megamoe_udma_sparse_lanes(udma_qps, token_qps, world_size=size) if need_grad else 0
-            )
         except (TypeError, ValueError, ImportError, RuntimeError) as failure:
             error = str(failure)
         # 在进入 SHMEM 之前共同校验布局，不能各 rank 各自选择通信偏移。
@@ -348,7 +342,7 @@ class W8A8Buffer(SymmBuffer):
                 placement_cost,
             )
         if udma_stages:
-            config += (token_qps, udma_qps, udma_sparse_lanes)
+            config += (token_qps, udma_qps)
         api.collective_check(group, "configuration", error, config)
         ext = api._extension()
         if bf16:
@@ -462,8 +456,7 @@ class W8A8Buffer(SymmBuffer):
             error = str(failure)
         # 输入分配失败先通知所有 rank，再进入 SHMEM，避免其他 rank 已在建链等待。
         api.collective_check(group, "input allocation", error)
-        self._udma_sparse_lanes = udma_sparse_lanes
-        self._launch_udma_stages = _encode_udma_stages_with_sparse(udma_stages, udma_sparse_lanes)
+        self._launch_udma_stages = udma_stages
         self._runtime = api._MegaRuntime(
             group,
             capacity,
@@ -472,9 +465,6 @@ class W8A8Buffer(SymmBuffer):
             bf16_training=bf16_training,
             w8a8_training=w8a8_training,
             udma_qps=udma_qps,
-            udma_sparse_lanes=udma_sparse_lanes,
-            ranks_per_node=ranks_per_node,
-            udma_token_qps=token_qps,
             debug_collectives=debug_collectives,
             weight_arena=self._symmetric_weight_arena,
         )

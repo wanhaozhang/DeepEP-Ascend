@@ -186,7 +186,6 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::ForwardW8A8Inference(
     SharedW8A8Launch local(shared, y, limit, StreamAllocations{}, false, false, platform_.block_dim);
     auto launch_tiling = tiling_;
     launch_tiling.udmaStages = udma_stages ? W8A8TrainingTransport(udma_stages) : 0U;
-    launch_tiling.udmaSparseLanes = MegaMoeTransport::SparseQpLanes(launch_tiling.udmaStages);
     launch_tiling.w8a8RowMajorWeight = row_major_weight;
     launch_tiling.w8a8RowMajorWeightScale = row_major_scale1;
     if (activation_clamp) launch_tiling.clampLimit = static_cast<float>(*activation_clamp);
@@ -309,7 +308,6 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
                                     local.args.mxX.data && local.args.mxActivation.data));
     const bool fusedForward = directPolicy && hasShared;
     tiling.udmaStages = FlexLaunch(udma_stages, false, capabilities != 0U, replica.has_value(), false, capabilities, fusedForward);
-    tiling.udmaSparseLanes = MegaMoeTransport::SparseQpLanes(tiling.udmaStages);
     if (save_dispatched_x && dispatch_bf16) {
         TORCH_CHECK(fits_bf16_dispatch_, "Insufficient symmetric window for saved BF16 Dispatch");
         ConfigureSavedBf16Dispatch(tiling, platform_.ub);

@@ -2,7 +2,6 @@
 #pragma once
 
 #include <cstdint>
-#include "runtime/megamoe_udma_plan.hpp"
 
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
 #include "kernel_operator.h"

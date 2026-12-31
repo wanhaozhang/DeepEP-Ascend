@@ -1153,7 +1153,8 @@ class W8A8Function(torch.autograd.Function):
             placement,
             prepared,
         )
-        if not owner.flexbal and backward_weights_provider is not None and prepared is not None:
+        is_flexbal = getattr(owner, "flexbal", False)
+        if not is_flexbal and backward_weights_provider is not None and prepared is not None:
             # Native backward obtains forward W1 from backward_weights_provider when recomputing.
             w1_forward = ()
         elif recompute and backward_weights_provider is not None and weight_slot is not None:
@@ -1210,8 +1211,8 @@ class W8A8Function(torch.autograd.Function):
         dispatch = state.dispatch if owner.save_dispatched_x else (x if replay_x else None)
         scales = state.scales if owner.save_dispatched_x else None
         token = ts = None
-        if not owner.flexbal or not replay_x:
-            layout = state.counts if (not owner.flexbal or ctx.rebuild_dispatch is not None) else offsets[-1:]
+        if not is_flexbal or not replay_x:
+            layout = state.counts if (not is_flexbal or ctx.rebuild_dispatch is not None) else offsets[-1:]
             ctx.backward_layout = layout.to("cpu", non_blocking=True)
             ctx.counts_ready = torch.npu.current_stream().record_event()
         if owner.save_dispatched_x:
@@ -1275,17 +1276,18 @@ class W8A8Function(torch.autograd.Function):
         if ctx.has_shared_w1:
             saved, shared_w1 = saved[:-2], saved[-2:]
         owner = ctx.owner
+        is_flexbal = getattr(owner, "flexbal", False)
         provided_routed = provided_shared = None
         bwd_slot = None
         needs_bwd_stage = False
         if ctx.backward_weights_provider is not None:
             recompute_shared = sw1 is not None and shared_z is None
             provided_routed, forward_w1, bwd_slot, provided_shared, needs_bwd_stage = _provided_weights(
-                ctx, owner, dy.device, w1 is None, sw1, sw2, recompute_shared, flexbal=owner.flexbal
+                ctx, owner, dy.device, w1 is None, sw1, sw2, recompute_shared, flexbal=is_flexbal
             )
             if provided_routed is not None:
                 weights = (*provided_routed[0].dgrad_pair, *provided_routed[1].dgrad_pair)
-                if not owner.flexbal and ctx.recompute:
+                if not is_flexbal and ctx.recompute:
                     saved = forward_w1
         elif w1 is None:
             weights, saved = saved[:4], saved[4:]
@@ -1337,7 +1339,7 @@ class W8A8Function(torch.autograd.Function):
                 owner._p1_udma_replica_pipeline and w1 is None and dy.shape[0] % 64 == 0
             )
             shared_fast_ok = (
-                (ctx.shared_mx and owner.fuse_shared_and_redispatch and ctx.shared_backward is None)
+                (ctx.shared_mx and getattr(owner, "fuse_shared_and_redispatch", False) and ctx.shared_backward is None)
                 if getattr(owner, "num_shared_experts", 1) > 0
                 else (sw1 is None and ctx.shared_backward is None)
             )
@@ -1355,11 +1357,11 @@ class W8A8Function(torch.autograd.Function):
                 external_z = callback_gate_up(shared_z, source.shape[0], ctx.limit)
                 finish_shared = ctx.shared_backward(source, sw1, sw2, external_z, dy, ctx.limit)
             counts = None
-            if owner.flexbal and ctx.source_replay:
+            if is_flexbal and ctx.source_replay:
                 rows = owner.max_recv_tokens
             else:
                 ctx.counts_ready.synchronize()
-                if not owner.flexbal or ctx.rebuild_dispatch is not None:
+                if not is_flexbal or ctx.rebuild_dispatch is not None:
                     counts = ctx.backward_layout.tolist()
                     rows = sum(counts)
                 else:
@@ -1439,7 +1441,7 @@ class W8A8Function(torch.autograd.Function):
                     if recompute_shared:
                         weight_operand = (
                             _shared_block_operand
-                            if (not owner.flexbal or getattr(owner, "_shared_weight_quant", "1d") == "2d")
+                            if (not is_flexbal or getattr(owner, "_shared_weight_quant", "1d") == "2d")
                             else _shared_operand
                         )
                         if not shared_w1:
@@ -1455,7 +1457,7 @@ class W8A8Function(torch.autograd.Function):
                             sw1,
                             sw2,
                             backward=True,
-                            cacheable=w1 is None and owner.flexbal and owner.fuse_shared_and_redispatch,
+                            cacheable=w1 is None and is_flexbal and getattr(owner, "fuse_shared_and_redispatch", False),
                         )
                     # The fused backward prepares all shared activation planes.
                     # Recompute also needs the forward Gate/Up weight and its scales.
@@ -1480,7 +1482,7 @@ class W8A8Function(torch.autograd.Function):
                 shared_dx = torch.empty_like(source)
                 up = shared_dx if ctx.shared_mx else torch.empty_like(source)
                 shared += (shared_dy.contiguous(), shared_dx, up)
-            if not owner.flexbal and counts is not None and not token_pair:
+            if not is_flexbal and counts is not None and not token_pair:
                 balance_args["token_pitch_rows"] = sum((n + 255) // 256 * 256 for n in counts)
             dx, dp, dw1, dw2, timer = plan.backward(
                 contiguous_dy,
@@ -1595,7 +1597,8 @@ def run(
     with buffer._lock:
         runtime.ensure_alive()
         caller = runtime.use_caller_stream()
-        sequence = buffer._sequence
+        is_flexbal = getattr(buffer, "flexbal", False)
+        sequence = getattr(buffer, "_sequence", 0)
         limit = training_clamp(activation_clamp)
         bs, h, f = y.shape[0], buffer.hidden, buffer.intermediate_hidden
         e = buffer.num_experts // runtime.world_size
@@ -1666,7 +1669,7 @@ def run(
         )
         if backward_weights_provider is not None:
             if not callable(backward_weights_provider) or (
-                prepared is None if buffer.flexbal else (prepared is None and prepared_shared is None)
+                prepared is None if is_flexbal else (prepared is None and prepared_shared is None)
             ):
                 raise ValueError("backward_weights_provider must be callable and requires prepared weights")
         elif gradients and (
@@ -1676,7 +1679,7 @@ def run(
             raise ValueError("Forward-only prepared weights require backward_weights_provider for training")
         fwd_slot, forward_addresses = None, ()
         needs_fwd_stage = False
-        if buffer.flexbal:
+        if is_flexbal:
             require_dgrad = gradients and backward_weights_provider is None
             fwd_slot, forward_addresses = _require_symmetric_weights(
                 buffer,
@@ -1707,7 +1710,7 @@ def run(
             )
         placement = None
         experts = e
-        if buffer.fuse_shared_and_redispatch and (
+        if getattr(buffer, "fuse_shared_and_redispatch", False) and (
             buffer.shared_forward
             or buffer.shared_backward
             or buffer.dispatch_rebuilder
@@ -1715,7 +1718,7 @@ def run(
             or buffer.save_dispatched_x
         ):
             raise ValueError("Fused shared and redispatch requires native shared forward/backward and source replay")
-        if buffer.flexbal:
+        if is_flexbal:
             from ._rank_plan import W8A8DeviceRankPlan as DeviceRankPlan
 
             if buffer.dispatch_rebuilder is not None and buffer.dispatch_rebuilder_factory is None:
@@ -1811,7 +1814,10 @@ def run(
                 timer_capture.rank_workspace = workspace
             if placement.uses_physical:
                 ids, experts = physical, 2 * e
-        buffer._prepare(bs, experts=experts)
+        if is_flexbal:
+            buffer._prepare(bs, experts=experts)
+        else:
+            buffer._prepare(bs)
         # Native forward records the tensors it reads; these originals are converted in Python.
         if prepared is None:
             w1.record_stream(caller)

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 torch = pytest.importorskip("torch")
-from deep_ep_experimental.megamoe import _gate_up, _w8a8 as op  # noqa: E402
+from deep_ep_experimental.megamoe import _gate_up, _w8a8_autograd as op  # noqa: E402
 
 
 def test_quantizer_hooks_remain_local_to_each_extension(monkeypatch):

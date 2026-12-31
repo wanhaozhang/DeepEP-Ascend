@@ -104,7 +104,7 @@ def test_framework_half_honors_call_time_clamp(monkeypatch, external):
         return activation(1, 2), args
 
     fake = SimpleNamespace(enqueue_shared_forward=enqueue, enqueue_shared_backward=enqueue)
-    monkeypatch.setitem(sys.modules, "deep_ep_experimental.megamoe._w8a8", fake)
+    monkeypatch.setitem(sys.modules, "deep_ep_experimental.megamoe._w8a8_autograd", fake)
     args = parse(
         monkeypatch,
         "--shared-expert",

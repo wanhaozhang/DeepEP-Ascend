@@ -86,7 +86,7 @@ def transpose(pair):
 
 def old_weights(kind, phase, pairs, first):
     # Only the reference recreates the old framework's private construction.
-    from deep_ep_experimental.megamoe._w8a8 import PreparedW8A8Weight
+    from deep_ep_experimental.megamoe._w8a8_autograd import PreparedW8A8Weight
 
     fwd = phase == "forward"
     stream = torch.npu.current_stream()

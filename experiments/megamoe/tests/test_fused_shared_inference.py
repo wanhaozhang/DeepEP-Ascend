@@ -10,7 +10,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 from deep_ep_experimental import megamoe  # noqa: E402
-from deep_ep_experimental.megamoe import api, _w8a8, _w8a8_api as w8a8_api  # noqa: E402
+from deep_ep_experimental.megamoe import api, _w8a8_autograd as _w8a8, _w8a8 as w8a8_api  # noqa: E402
 
 
 def _pair(s, n, k):

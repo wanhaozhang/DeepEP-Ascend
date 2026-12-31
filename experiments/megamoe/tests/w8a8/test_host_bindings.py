@@ -50,7 +50,7 @@ def test_extension_protocol(inference):
         ]
     forward = (
         "x ids p w1 w2 s1 s2 out limit save_gate_up save_dispatched_x capture_timer fp32_topk "
-        "inputs shared dispatch_bf16 udma_stages replica home planner planner_inputs proportional fixed_owner"
+        "inputs shared dispatch_bf16 udma_stages replica home planner planner_inputs proportional"
     )
     backward = (
         "dy packed_p dispatch scales maps offsets compressed weight_pairs limit capture_timer inputs "

@@ -112,8 +112,6 @@ def test_no_grad_training_shared(monkeypatch, flex, count, width, legacy, separa
         topk_weights=torch.ones(m, 1, dtype=x.dtype),
         flexbal=flex,
         _sequence=0,
-        flexbal_owner_push=False,
-        flexbal_fixed_owner=False,
         flexbal_proportional=True,
         fuse_shared_and_redispatch=flex,
         dispatch_bf16=False,

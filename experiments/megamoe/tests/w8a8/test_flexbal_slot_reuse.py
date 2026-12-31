@@ -821,20 +821,6 @@ def test_flexbal_auto_max_recv_tokens_default(backend, monkeypatch):
     finally:
         explicit_buf.destroy()
 
-    with pytest.raises(ValueError, match="flexbal_fixed_owner"):
-        api.SymmBuffer(
-            backend.buffer.group,
-            4,
-            16,
-            1,
-            1024,
-            256,
-            mma_type="fp8xfp8",
-            need_grad=True,
-            flexbal=True,
-            flexbal_fixed_owner=True,
-        )
-
 
 @pytest.mark.parametrize("use_fused_stage", [True, False])
 def test_flexbal_stage_symmetric_weights_runs_on_caller_stream(backend, monkeypatch, use_fused_stage):

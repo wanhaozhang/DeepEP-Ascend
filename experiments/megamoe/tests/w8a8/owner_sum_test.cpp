@@ -846,7 +846,7 @@ int main()
         tiles.tileCount[1] = 2;
         qps.qp_num = 56;
         expectedQp = 11;
-        tiles.BindAssistUdma(reinterpret_cast<GM_ADDR>(scratch.data()), 7, 32, 24, 11, 0);
+        tiles.BindAssistUdma(reinterpret_cast<GM_ADDR>(scratch.data()), 7, 32, 24, 11);
         assert(tiles.udmaQp == 11 &&
                tiles.udmaScratch == reinterpret_cast<GM_ADDR>(scratch.data()) + uint64_t(24 + 7) * 8 * tileBytes);
         std::vector<float> p1(2 * words, 16777216.f), p2(2 * words, -16777216.f), p3(2 * words, 1.f);

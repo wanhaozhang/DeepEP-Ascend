@@ -104,9 +104,10 @@ class DeviceRankPlan(_RankWorkspace):
 class W8A8DeviceRankPlan(_RankWorkspace):
     """W8A8 FlexBal device rank planner handle with lazy CPU status inspection."""
 
-    def __init__(self, physical_ids, mapping, work, home, capacity, proportional=False):
+    def __init__(self, physical_ids, mapping, work, home, capacity, proportional=False, fixed_owner=False):
         quota_fn = _proportional_source_quota if proportional else _source_quota
         super().__init__(physical_ids, mapping, work, home, capacity, quota_fn)
+        self._fixed_owner = fixed_owner
         self.uses_physical = True
 
     @property
@@ -127,7 +128,7 @@ class W8A8DeviceRankPlan(_RankWorkspace):
 
     @cached_property
     def is_identity(self):
-        return not any(self._status)
+        return not self._fixed_owner and not any(self._status)
 
     @cached_property
     def snapshot(self):

@@ -47,8 +47,12 @@ int main() {
     // Verify FlexLaunch forward and backward masks are deterministic.
     const uint32_t fwd = FlexLaunch(kW8A8Default, false, true, true, false, ~0U, true);
     const uint32_t bwd = FlexLaunch(kW8A8Default, true, true, true, false);
+#ifdef DEEPEP_MEGAMOE_UDMA
     assert((fwd & flexbal::kForwardPipeline) == flexbal::kForwardPipeline);
     assert((bwd & flexbal::kBackwardPipeline) == flexbal::kBackwardPipeline);
+#else
+    assert(fwd == 0U && bwd == 0U);
+#endif
 
     // Verify FlexBackwardTransport for large-weight (H>=5120, F>=2048) vs standard shapes.
     MegaMoeTrainW8A8::TrainParams p{};

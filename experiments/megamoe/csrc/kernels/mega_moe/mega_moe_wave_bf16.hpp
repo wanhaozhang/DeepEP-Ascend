@@ -1207,7 +1207,6 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::DispatchWave(const WaveR
                                         packed - slice.packed, packed,
                                         params_.workspaceInfo.ptrA ? layout.SavedRow(slice, t) : 0, t.rowCount);
                     });
-            }
         }
         // All workers retire each slice, including empty intersections.
         // Publish only after both X and p writes have completed.

@@ -22,8 +22,8 @@
 extern "C" void moonep_rank_budget_do(
     uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped, uint8_t* slots, uint8_t* work,
     int32_t rank, int32_t world, int32_t routes, int32_t home, int32_t capacity, uint64_t offset, bool capture,
-    bool proportional, int32_t homeBudget, bool rank_prefix, bool admit, uint64_t signature, uint8_t* probabilities,
-    bool fp32, bool integrated_admission, bool trap_on_failure);
+    bool proportional, int32_t homeBudget, int32_t topk, bool rank_prefix, bool admit, uint64_t signature,
+    uint8_t* probabilities, bool fp32, bool integrated_admission, bool trap_on_failure);
 
 extern "C" void moonep_control_do(uint32_t, void*, uint8_t*, uint8_t*, int, int, int, uint64_t, uint64_t, int);
 
@@ -219,8 +219,9 @@ void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Te
                                                           ids.size(0), ids.size(1), capacity, proportional, false);
     moonep_rank_budget_do(MegaMoeBalance::kRankBlocks, stream.stream(), Ptr(ids), Ptr(context_), Ptr(physical),
                           Ptr(map), Ptr(work), config_.rank, config_.world, ids.numel(), config_.home, capacity,
-                          config_.baseOffset + layout_.totalBytes, capture, proportional, homeBudget, rank_prefix,
-                          signature.has_value(), signature.value_or(0), probabilities ? Ptr(*probabilities) : nullptr,
+                          config_.baseOffset + layout_.totalBytes, capture, proportional, homeBudget,
+                          static_cast<int32_t>(ids.size(1)), rank_prefix, signature.has_value(),
+                          signature.value_or(0), probabilities ? Ptr(*probabilities) : nullptr,
                           probabilities && probabilities->scalar_type() == torch::kFloat, integrated_admission,
                           trap_on_failure);
 }

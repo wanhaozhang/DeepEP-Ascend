@@ -72,7 +72,7 @@ def make_buffer(monkeypatch):
             patch.setattr(torch, "device", lambda name: cpu)
             if path == "flex":
                 buf = balancing.BalancedBF16Buffer(
-                    group, 4, 2, 1, 256, 256, replica_slots=0, fuse_shared_and_redispatch=True, **params
+                    group, 4, 2, 1, 256, 256, replica_slots=2, **params
                 )
             else:
                 buf = api.SymmBuffer(

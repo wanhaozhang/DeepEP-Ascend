@@ -1121,6 +1121,7 @@ def run(
                 e,
                 buffer.max_recv_tokens,
                 buffer.flexbal_proportional,
+                fixed_owner=True,
             )
             placement.shared_blocks = shared_blocks
             placement.prepared_shared = prepared_shared

@@ -1132,7 +1132,7 @@ extern "C" __attribute__((visibility("default"))) void moonep_control_do(uint32_
 extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moonep_rank(
     GM_ADDR topk_idx, GM_ADDR peer_context, GM_ADDR dst, GM_ADDR physical_map, GM_ADDR work,
     int32_t rank, int32_t world, int32_t N, int32_t epn, int32_t capacity, uint64_t symmetric_offset, bool capture,
-    bool proportional, int32_t homeBudget, bool use_rank_prefix, bool admit, uint64_t signature,
+    bool proportional, int32_t homeBudget, int32_t topk, bool use_rank_prefix, bool admit, uint64_t signature,
     GM_ADDR probabilities, bool fp32, bool integrated_admission, bool trap_on_failure) {
 #if defined(__NPU_DEVICE__)
 #ifdef DEEPEP_MEGAMOE_TIMER
@@ -2387,11 +2387,11 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
 extern "C" __attribute__((visibility("default"))) void moonep_rank_budget_do(
     uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped, uint8_t* slots,
     uint8_t* work, int32_t rank, int32_t world, int32_t n, int32_t home, int32_t capacity,
-    uint64_t offset, bool capture, bool proportional, int32_t homeBudget, bool use_rank_prefix, bool admit,
+    uint64_t offset, bool capture, bool proportional, int32_t homeBudget, int32_t topk, bool use_rank_prefix, bool admit,
     uint64_t signature, uint8_t* probabilities, bool fp32, bool integrated_admission, bool trap_on_failure) {
     mega_moe_moonep_rank<<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, world, n, home,
-        capacity, offset, capture, proportional, homeBudget, use_rank_prefix, admit, signature, probabilities, fp32,
-        integrated_admission, trap_on_failure);
+        capacity, offset, capture, proportional, homeBudget, topk, use_rank_prefix, admit, signature, probabilities,
+        fp32, integrated_admission, trap_on_failure);
 }
 
 #include "common/mega_moe_stage_mx.hpp"

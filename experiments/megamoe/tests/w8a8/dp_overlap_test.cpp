@@ -252,9 +252,6 @@ void Check(uint32_t rows, uint32_t width, bool enabled, bool fp32, bool donate, 
             assert(logDp.casts == (fp32 ? 0 : batches));
             assert(logDp.vectorEvents == (enabled && sender && ready ? batches : 0));
             assert(logDp.polls == (!sender || !batches ? 0 : std::min<uint32_t>(polls, (batches - 1) / 4)));
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-            assert(logDp.reductions.size() == batches && logDp.sends == logDp.reductions);
-#endif
             if (pass || !mine) break;
             pair.tail = {};
             pair.tail.assistFirst = mine - OwnerDpTail::bias;

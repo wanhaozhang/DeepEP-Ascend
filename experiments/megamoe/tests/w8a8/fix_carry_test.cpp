@@ -39,35 +39,6 @@ constexpr int GetBlockIdx() { return 19; }
 }
 namespace MegaMoeImpl { constexpr int INT_CACHELINE = 16; }
 
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-struct MegaMoeTrainTimerDevice {
-    struct MetadataContext { uint32_t row; };
-    MetadataContext ctx;
-    uint32_t wave;
-    void SetWave(uint32_t w) { wave = w; }
-    MetadataContext SaveMetadataContext() { return ctx; }
-    void RestoreMetadataContext(MetadataContext c) { ctx = c; }
-};
-struct MegaMoeTrainTimerRestoreTask {
-    MegaMoeTrainTimerDevice* t;
-    uint32_t row;
-    explicit MegaMoeTrainTimerRestoreTask(MegaMoeTrainTimerDevice* p) : t(p), row(p ? p->ctx.row : 0) {}
-    ~MegaMoeTrainTimerRestoreTask() { if (t) t->ctx.row = row; }
-};
-struct MegaMoeTrainTimerFlagScope {
-    static inline uint32_t source, wave, kind, batch, calls;
-    MegaMoeTrainTimerFlagScope(MegaMoeTrainTimerDevice* t, bool pub, uint32_t section, int, int core,
-                               uint32_t count, bool keep) {
-        if (!t) return;
-        assert(pub && keep && core == 19 && AscendC::armed);
-        source = t->ctx.row;
-        wave = t->wave;
-        kind = section;
-        batch = count;
-        ++calls;
-    }
-};
-#endif
 #include "kernels/mega_moe/common/mega_moe_fix_carry.hpp"
 
 int main() {
@@ -76,10 +47,6 @@ int main() {
     ForwardFixCarry carry{};
     int32_t gm[2][64 * INT_CACHELINE]{};
     int32_t expected[2][64]{};
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-    MegaMoeTrainTimerDevice timer{};
-    using Trace = MegaMoeTrainTimerFlagScope;
-#endif
     for (int expert = 0; expert < 8; ++expert)
     for (uint32_t slot : {0U, 1U})
     for (uint32_t count = 1; count <= 4; ++count)
@@ -94,12 +61,6 @@ int main() {
         preBarrierWrites = -1;
         armed = slot ? EVENT_ID7 : EVENT_ID6;
         carry.currentWave = 8;
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-        carry.timer = expert ? &timer : nullptr;
-        timer.ctx.row = first;
-        timer.wave = carry.currentWave;
-        const auto before = Trace::calls;
-#endif
         auto* base = gm[projection];
         carry.Save(base, projection ? 0 : expert + 1, slot, indices, count);
         // The caller's mutable problem, wave, address and scheduler storage change.
@@ -107,10 +68,6 @@ int main() {
         base = gm[1 - projection];
         assert(base != carry.base);
         carry.currentWave = 7;
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-        timer.ctx.row = first + 64;
-        timer.wave = carry.currentWave;
-#endif
         assert(armed && writes.empty());
         carry.Retire();
         carry.Retire();
@@ -123,13 +80,5 @@ int main() {
         for (int plane : {0, 1})
             for (uint32_t row = 0; row < 64; ++row)
                 assert(gm[plane][row * INT_CACHELINE] == expected[plane][row]);
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-        assert(Trace::calls == before + (expert != 0));
-        if (expert) {
-            assert(Trace::kind == uint32_t(0x82 + projection) && Trace::wave == 8 &&
-                   Trace::source == first && Trace::batch == count);
-        }
-        assert(timer.ctx.row == first + 64 && timer.wave == 7);
-#endif
     }
 }

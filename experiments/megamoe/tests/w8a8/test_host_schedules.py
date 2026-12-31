@@ -26,10 +26,8 @@ def run_fixture(w8a8_includes, tmp_path):
     command = [compiler] if compiler else [zig, "c++"]
     exe = tmp_path / ("pipeline.exe" if os.name == "nt" else "pipeline")
 
-    def run(fixture, detail=False, product=False):
+    def run(fixture, product=False):
         flags = []
-        if detail:
-            flags.append("-DDEEPEP_MEGAMOE_TIMER_DETAIL")
         if fixture == "owner_sum":
             # The fixture implements the hardware operations and timer interfaces.
             for name in ("kernel_operator.h", "mc2_common/mc2_kernel_utils.hpp", "timer/ascend_timer_device.hpp"):
@@ -80,9 +78,8 @@ def test_device_schedules(run_fixture, fixture):
     run_fixture(fixture)
 
 
-@pytest.mark.parametrize("detail", [False, True])
 @pytest.mark.parametrize("train_only,product", [(False, False), (True, False), (True, True)])
-def test_backward_dp_overlap(tmp_path, run_fixture, detail, train_only, product):
+def test_backward_dp_overlap(tmp_path, run_fixture, train_only, product):
     """Execute the actual page, donation, dX poll and scatter loops on the host."""
     stage = FLEX / "kernels/mega_moe/stage"
     vector = (stage / "mega_moe_w8a8_vector_backward.hpp").read_text(encoding="utf-8")
@@ -96,12 +93,11 @@ def test_backward_dp_overlap(tmp_path, run_fixture, detail, train_only, product)
         start = source.index(f"__aicore__ inline void FusedTrain::{name}(")
         definitions.append(source[start : source.index("\n}", start) + 2])
     (tmp_path / "dp_overlap_device.hpp").write_text("\n".join(definitions), encoding="utf-8")
-    run_fixture("dp_overlap", detail, product=product)
+    run_fixture("dp_overlap", product=product)
 
 
-@pytest.mark.parametrize("detail", [False, True])
-def test_forward_fix_carry(run_fixture, detail):
-    run_fixture("fix_carry", detail)
+def test_forward_fix_carry(run_fixture):
+    run_fixture("fix_carry")
 
 
 @pytest.mark.parametrize("ub", [196608, 253952])
@@ -185,12 +181,12 @@ def test_dx_ready_rows(tmp_path, run_fixture, product):
     run_fixture("dx_rows", product=product)
 
 
-@pytest.mark.parametrize("detail", [False, True])
-def test_dw1_stripe_poll(tmp_path, run_fixture, detail):
+@pytest.mark.parametrize("timer", [False, True])
+def test_dw1_stripe_poll(tmp_path, run_fixture, timer):
     stage = FLEX / "kernels/mega_moe/stage/mega_moe_w8a8_schedule_backward.hpp"
     source = stage.read_text(encoding="utf-8")
     start = source.index("__aicore__ inline bool FusedTrain::FindReadyDw1(")
     end = source.index("\n}", start) + 2
-    prefix = "#define DEEPEP_MEGAMOE_TIMER 1\n" if detail else ""
+    prefix = "#define DEEPEP_MEGAMOE_TIMER 1\n" if timer else ""
     (tmp_path / "dw1_poll_device.hpp").write_text(prefix + source[start:end], encoding="utf-8")
-    run_fixture("dw1_stripe", detail)
+    run_fixture("dw1_stripe")

@@ -69,11 +69,6 @@ PYBIND11_MODULE(_C, module)
     module.attr("inference_enabled") = bool(DEEPEP_MEGAMOE_BUILD_INFERENCE);
     module.attr("w8a8_training_enabled") = bool(DEEPEP_MEGAMOE_BUILD_W8A8_TRAIN);
     module.attr("bf16_training_enabled") = bool(DEEPEP_MEGAMOE_BUILD_BF16_TRAIN);
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-    module.attr("timer_detail_enabled") = true;
-#else
-    module.attr("timer_detail_enabled") = false;
-#endif
     module.attr("quantized_enabled") = bool(DEEPEP_MEGAMOE_BUILD_INFERENCE);
     module.attr("jit_enabled") = bool(DEEPEP_MEGAMOE_BUILD_INFERENCE);
     module.attr("bf16_enabled") = bool(DEEPEP_MEGAMOE_BUILD_BF16_TRAIN);

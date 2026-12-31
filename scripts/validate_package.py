@@ -317,14 +317,12 @@ infer = mode == "full"
 w8a8 = mode in ("full", "w8a8_train")
 bf16 = mode in ("full", "bf16_train")
 timer = {config["timer"]!r}
-detail = {config["timer_detail"]!r}
 udma = {config["udma"]!r}
 
 module = _extension()
 assert pathlib.Path(module.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve())
 assert module.api_protocol == 16
 assert module.build_mode == mode and module.timer_enabled is timer
-assert module.timer_detail_enabled is detail
 assert callable(getattr(module, "training_udma_qps", None)) is udma
 assert module.inference_enabled is module.quantized_enabled is infer
 assert module.bf16_training_enabled is module.bf16_enabled is bf16

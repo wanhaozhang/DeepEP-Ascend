@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Run the rank planner's logical-column and V4 fallback regressions on CPU."""
 
 import os

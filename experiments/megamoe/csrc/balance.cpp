@@ -1,4 +1,4 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 
 #include "balance.hpp"
 #include "kernels/mega_moe/balance/moonep_rank_layout.hpp"

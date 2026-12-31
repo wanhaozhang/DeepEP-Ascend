@@ -1,4 +1,4 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 // Execute the actual dY and X schedules with host event and DMA recorders. The stub
 // quantizer models the issue/retire protocol, not Ascend arithmetic or latency.
 #include <algorithm>

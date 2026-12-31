@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """CPU coverage for FlexBal row ownership, wave handoff and saved projection layout."""
 
 from pathlib import Path

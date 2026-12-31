@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """CPU checks for the saved projection boundary, independent of NPU quantized GEMMs."""
 
 import pytest

@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from ascend_deepep._store import StoreGroup
     from torch import Tensor, dtype
     from torch.distributed import ProcessGroup
-    from ._prepared_w8a8 import PreparedSharedW8A8Weights, PreparedW8A8Weight
+    from ._w8a8 import PreparedSharedW8A8Weights, PreparedW8A8Weight
 
     WeightPair = tuple[Tensor, Tensor]
     BackwardWeightsProvider = Callable[
@@ -55,7 +55,6 @@ def _flexbal_direct_home(owner):
             or (getattr(owner, "num_shared_experts", 1) == 0 and not getattr(owner, "save_dispatched_x", True))
         )
         and owner.gmm1_save_type in ("bf16", "mxfp8", "none")
-        and not owner.flexbal_owner_push
         and not owner.dispatch_bf16
     )
 
@@ -91,11 +90,6 @@ class W8A8Buffer(SymmBuffer):
         shared_weight_quant: Literal["1d", "2d"] | None = None,
         flexbal: bool = False,
         flexbal_proportional: bool | None = None,
-        flexbal_fixed_owner: bool = False,
-        flexbal_cost_ns: tuple[int, ...] | None = None,
-        flexbal_owner_push: bool = False,
-        flexbal_planner: Literal["device", "device_v4", "v4", "greedy", "owner_cost"] = "device",
-        flexbal_locality_quota: bool = False,
         symmetric_weight_layers: int | None = None,
         fuse_shared_and_redispatch: bool | None = None,
         forward_dispatch: str | None = None,
@@ -134,18 +128,12 @@ class W8A8Buffer(SymmBuffer):
         if gmm1_save_type is None:
             gmm1_save_type = "bf16"
         error = None
-        placement_cost = None
         try:
             api.integer("world_size", size, 2, 1024 if bf16 else 128)
             if type(flexbal) is not bool:
                 raise TypeError("flexbal and fuse_shared_and_redispatch must be bool")
             if not flexbal and (
                 (flexbal_proportional is not None and flexbal_proportional is not False)
-                or flexbal_fixed_owner is not False
-                or flexbal_cost_ns is not None
-                or flexbal_owner_push is not False
-                or flexbal_planner != "device"
-                or flexbal_locality_quota is not False
                 or (fuse_shared_and_redispatch is not None and fuse_shared_and_redispatch is not False)
                 or (shared_weight_quant is not None and shared_weight_quant != "1d")
             ):
@@ -201,54 +189,16 @@ class W8A8Buffer(SymmBuffer):
                 max_tokens=16384 if bf16 else 65536,
                 check_world=False,
             )
-            if type(flexbal_owner_push) is not bool or (flexbal_owner_push and not flexbal):
-                raise ValueError("flexbal_owner_push requires FlexBal")
-            if type(flexbal_fixed_owner) is not bool or (flexbal_fixed_owner and not flexbal):
-                raise ValueError("flexbal_fixed_owner requires FlexBal")
             if type(flexbal_proportional) is not bool or (flexbal_proportional and not flexbal):
                 raise ValueError("flexbal_proportional requires FlexBal")
-            if type(flexbal_locality_quota) is not bool or (flexbal_locality_quota and not flexbal):
-                raise ValueError("flexbal_locality_quota requires FlexBal")
-            if flexbal and flexbal_planner == "device":
-                flexbal_planner = api.os.environ.get("DEEPEP_MEGAMOE_FLEXBAL_PLANNER", "device")
-            if flexbal_planner == "owner_cost" and (
-                not flexbal_proportional
-                or flexbal_fixed_owner
-                or flexbal_locality_quota
-                or size != 32
-                or num_experts != 256
-                or num_topk != 8
-                or num_max_tokens_per_rank != 4096
-                or ranks_per_node != 8
-            ):
-                raise ValueError("owner_cost requires EP32/8 per node, E256, M4096, Top8, proportional placement")
-            if flexbal_planner not in ("device", "device_v4", "v4", "greedy", "owner_cost"):
-                raise ValueError("flexbal_planner must be 'device', 'owner_cost', 'device_v4', 'v4', or 'greedy'")
-            if flexbal_planner != "device" and not flexbal:
-                raise ValueError("flexbal_planner requires FlexBal")
-            if flexbal_cost_ns is not None and flexbal_planner != "device":
-                raise ValueError("flexbal_cost_ns and flexbal_planner are mutually exclusive")
             if type(flexbal) is not bool or type(fuse_shared_and_redispatch) is not bool:
                 raise TypeError("flexbal and fuse_shared_and_redispatch must be bool")
             if flexbal and (not w8a8_training or num_experts // size > 32 or hidden % 256 or intermediate_hidden % 256):
                 raise ValueError("FlexBal requires W8A8 training, a supported home layout and H/F aligned to 256")
             if flexbal and max_recv_tokens is None:
-                if flexbal_fixed_owner:
-                    raise ValueError("FlexBal with flexbal_fixed_owner=True requires explicit max_recv_tokens")
                 max_recv_tokens = api._default_flexbal_max_recv_tokens(
                     num_max_tokens_per_rank, num_topk, size, num_experts // size
                 )
-            if flexbal_cost_ns is not None:
-                if not flexbal or size != 8 or flexbal_fixed_owner:
-                    raise ValueError("flexbal_cost_ns requires EP8 FlexBal without fixed owner")
-                if not isinstance(flexbal_cost_ns, (tuple, list)) or len(flexbal_cost_ns) not in (4, 5):
-                    raise ValueError("flexbal_cost_ns requires four or five integer costs in ns")
-                placement_cost = tuple(
-                    api.integer("flexbal_cost_ns", value, 1 if i == 0 else 0, (1 << 31) - 1)
-                    for i, value in enumerate(flexbal_cost_ns)
-                )
-                if len(placement_cost) == 4:
-                    placement_cost += (0,)
             if fuse_shared_and_redispatch:
                 if not flexbal or num_shared_experts < 1:
                     raise ValueError(
@@ -298,7 +248,7 @@ class W8A8Buffer(SymmBuffer):
                 raise ValueError("ranks_per_node must divide EP (contiguous node-major ranks)")
             token_qps = api._extension().training_udma_qps() if udma_stages else 0
             udma_qps = token_qps
-            if w8a8_training and flexbal and not flexbal_owner_push and udma_stages & 1:
+            if w8a8_training and flexbal and udma_stages & 1:
                 # ACLSHMEM_MAX_QP_NUM in the pinned Ascend 950 SDK is 56.
                 # Preserve every original token QP and use spare IDs for forward weights.
                 udma_qps = max(udma_qps, min(2 * udma_qps, 56))
@@ -334,12 +284,7 @@ class W8A8Buffer(SymmBuffer):
                 symmetric_weight_layers,
                 shared_weight_quant,
                 flexbal_proportional,
-                flexbal_fixed_owner,
-                flexbal_owner_push,
-                flexbal_planner,
-                flexbal_locality_quota,
                 fuse_shared_and_redispatch,
-                placement_cost,
             )
         if udma_stages:
             config += (token_qps, udma_qps)
@@ -423,11 +368,6 @@ class W8A8Buffer(SymmBuffer):
             self._init_flexbal(
                 shared_weight_quant,
                 flexbal_proportional,
-                flexbal_fixed_owner,
-                placement_cost,
-                flexbal_owner_push,
-                flexbal_planner,
-                flexbal_locality_quota,
                 fuse_shared_and_redispatch,
                 udma_stages,
                 save_dispatched_x,
@@ -480,11 +420,6 @@ class W8A8Buffer(SymmBuffer):
         self,
         shared_weight_quant,
         flexbal_proportional,
-        flexbal_fixed_owner,
-        placement_cost,
-        flexbal_owner_push,
-        flexbal_planner,
-        flexbal_locality_quota,
         fuse_shared_and_redispatch,
         udma_stages,
         save_dispatched_x,
@@ -494,13 +429,6 @@ class W8A8Buffer(SymmBuffer):
 
         self._shared_weight_quant = shared_weight_quant
         self.flexbal_proportional = flexbal_proportional
-        self.flexbal_fixed_owner = flexbal_fixed_owner
-        self.flexbal_cost_ns = placement_cost
-        self.flexbal_owner_push = flexbal_owner_push
-        self.flexbal_planner = flexbal_planner
-        self.flexbal_locality_quota = flexbal_locality_quota
-        self._host_plan_cache = {}
-        self._v4_last_opts = None
         self.fuse_shared_and_redispatch = fuse_shared_and_redispatch
         self.dispatch_rebuilder_factory = None
         self._balance = self.last_plan = None
@@ -544,18 +472,7 @@ class W8A8Buffer(SymmBuffer):
                 True,
                 4,
             )
-            if self.flexbal_cost_ns is not None:
-                self._balance.enable_rank_planner(cost_ns=self.flexbal_cost_ns)
-            elif self.flexbal_planner in ("device_v4", "owner_cost") or self.flexbal_locality_quota:
-                mode = {"device_v4": 1, "owner_cost": 2}.get(self.flexbal_planner, 0)
-                self._balance.enable_rank_planner(
-                    planner_mode=mode,
-                    locality_quota=self.flexbal_locality_quota,
-                    has_shared=self.num_shared_experts > 0,
-                )
-                self._v4_last_opts = (mode, self.flexbal_locality_quota, True, self.num_shared_experts > 0)
-            else:
-                self._balance.enable_rank_planner()
+            self._balance.enable_rank_planner()
         except Exception as failure:
             error = str(failure)
         try:

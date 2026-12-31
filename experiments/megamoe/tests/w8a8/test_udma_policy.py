@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Exercise training transport and scheduling policies without an NPU or a PyTorch installation."""
 
 import os

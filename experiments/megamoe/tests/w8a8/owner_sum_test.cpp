@@ -1,3 +1,5 @@
+// Copyright (c) 2026, Lu Lu
+
 // Run the actual GradientTiles SUM and drain code with host memory operations.
 // Some loads complete at the acquire event to check the prefetch schedule.
 // Device timing and arbitrary hardware reordering are outside this model.

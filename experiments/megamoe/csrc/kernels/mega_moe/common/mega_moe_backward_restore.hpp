@@ -1,4 +1,4 @@
-// Copyright (c) 2026, DeepEP contributors.
+// Copyright (c) 2026, Lu Lu.
 // In-kernel AIV1 backward replica weight prefetch and AIC panel readiness.
 #pragma once
 

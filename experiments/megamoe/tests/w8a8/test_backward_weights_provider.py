@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Exercise per-call W8A8 weight lifetimes with real CPU autograd and a stand-in native plan."""
 
 import gc

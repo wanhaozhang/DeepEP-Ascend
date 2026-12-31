@@ -1,3 +1,5 @@
+// Copyright (c) 2026, Lu Lu
+
 // Exercise the production dX sender with host counters and one nonempty
 // expert. A repeated or prematurely sent half is an error.
 #include <cassert>

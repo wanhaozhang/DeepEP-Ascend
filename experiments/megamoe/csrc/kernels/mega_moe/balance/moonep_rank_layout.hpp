@@ -1,3 +1,5 @@
+// Copyright (c) 2026, Lu Lu
+
 #pragma once
 #include "../common/mega_moe_balance_layout.hpp"
 namespace MegaMoeBalance {

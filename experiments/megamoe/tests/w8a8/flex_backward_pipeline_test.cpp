@@ -1,4 +1,4 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 // Host-only. Build with a C++17 compiler and -I experiments/megamoe/csrc.
 #include <algorithm>
 #include <cassert>

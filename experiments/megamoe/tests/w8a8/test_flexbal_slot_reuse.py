@@ -1,4 +1,4 @@
-# Copyright (c) 2026, FlexBal contributors
+# Copyright (c) 2026, Lu Lu
 
 """Host unit tests (no NPU/torch install required) for FlexBal single-slot reuse & backward_weights_provider."""
 

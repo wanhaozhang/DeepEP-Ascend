@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Host-only framework compatibility checks for the unified W8A8/BF16 API."""
 
 from inspect import signature

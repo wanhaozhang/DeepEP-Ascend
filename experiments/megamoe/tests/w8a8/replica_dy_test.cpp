@@ -1,4 +1,4 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 // Replay the production visit loop and row publications with synchronous
 // transfers. Each AIV1 has its own two event credits and W2 slot bitmap.
 #include <algorithm>

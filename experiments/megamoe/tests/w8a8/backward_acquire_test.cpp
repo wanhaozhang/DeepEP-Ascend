@@ -1,3 +1,5 @@
+// Copyright (c) 2026, Lu Lu
+
 // Execute extracted device code and check ordering of explicit DSB ALL calls.
 // This models the software contract only, not the NPU memory system.
 #include <cassert>

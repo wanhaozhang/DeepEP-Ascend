@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """CPU-only coverage for W8A8 and BF16 sharing the training Timer entry point."""
 
 from array import array

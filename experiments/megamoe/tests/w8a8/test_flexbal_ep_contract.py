@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Exercise the proportional routing oracle across the product EP range."""
 
 import re

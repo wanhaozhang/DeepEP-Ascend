@@ -1,4 +1,4 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 #pragma once
 
 #include "../common/mega_moe_w8a8_backward_params.hpp"

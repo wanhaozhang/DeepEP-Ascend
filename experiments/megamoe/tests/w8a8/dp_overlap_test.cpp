@@ -1,4 +1,4 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 // Execute the real dP producer and scatter. Use exact row IDs in place of
 // vector arithmetic to detect a stale bank, stale map, or duplicated send.
 #include <algorithm>

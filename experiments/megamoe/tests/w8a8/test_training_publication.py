@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Cross-core publication contracts shared by the training entry points."""
 
 from pathlib import Path

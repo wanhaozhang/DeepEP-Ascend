@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Exercise both RankWorkspace adapters with the same CPU-only device layout."""
 
 import runpy

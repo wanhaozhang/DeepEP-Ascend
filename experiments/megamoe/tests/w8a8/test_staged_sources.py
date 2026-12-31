@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Guard the production W8A8 include trees and ABI-specific header selection."""
 
 from pathlib import Path

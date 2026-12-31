@@ -1,4 +1,4 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 // Tile publication and FP32/BF16 Owner SUM, adapted from FlexBal's mega_moe_gradient_pipe.h.
 #pragma once
 #include "mega_moe_peer_slots.hpp"

@@ -1,4 +1,4 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 // Exercise the production Cube poller with delayed, out-of-order producers.
 #include <array>
 #include <cassert>

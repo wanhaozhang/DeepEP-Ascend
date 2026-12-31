@@ -1,4 +1,4 @@
-# Copyright (c) 2026, Wanhao Zhang
+# Copyright (c) 2026, Lu Lu
 
 """Per-invocation physical weights and fixed-owner gradients for BF16."""
 
@@ -12,14 +12,7 @@ from ._rank_plan import RANK_PLANNERS
 
 
 @torch.no_grad()
-def prepare_execution(
-    owner, has_replicas, physical_map, w1, w2, *, direct_home=False, peer_home_weights=None, hy4_replay=False
-):
-    if hy4_replay:
-        # The online planner fills physical_map after allocation. Restore only
-        # the mapped slots on the caller stream once the plan is admitted.
-        w1e, w2e = owner._get_shared_execution_weights(w1, w2, compact=True)
-        return w1e, w2e, None, None
+def prepare_execution(owner, has_replicas, physical_map, w1, w2, *, direct_home=False, peer_home_weights=None):
     slots, home = owner.physical_slots, owner.home_experts
     ready = descriptor = None
     if slots == home:
@@ -70,19 +63,6 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
             error = str(failure)
         collective_check(owner.group, "balanced execution buffers", error)
     execution_w1, execution_w2, ready, descriptor = execution
-    pulls_weights = getattr(b, "_replica_weight_udma", False)
-    if call.hy4_replay:
-        if call.has_replicas:
-            owner._balance.restore_replica_weights(w1, w2, physical_map, execution_w1, execution_w2)
-    elif (
-        call.has_replicas
-        and call.peer_home_weights is None
-        and (pulls_weights or not (call.direct_home and shared_weights))
-    ):
-        if call.execution is None and not pulls_weights:
-            owner._balance.publish_weights(w1, w2)
-        else:
-            owner._balance.publish_weights(w1, w2, physical_map)
     shared = []
     if shared_weights:
         gate_up = x.new_empty((2, x.shape[0], call.shared_width or shared_weights[1].shape[-1]))
@@ -126,7 +106,7 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
         call.limit,
         call.save_type,
         False,
-        b.save_dispatched_x and not call.hy4_replay and not (shared and getattr(owner, "redispatch_x", True)),
+        b.save_dispatched_x and not (shared and getattr(owner, "redispatch_x", True)),
         descriptor,
         shared,
         **options,
@@ -202,11 +182,6 @@ class BalancedBF16Function(torch.autograd.Function):
             owner, native, call, physical_ids, physical_map, x, p, w1, w2, out, shared_weights
         )
         dispatch = x if len(shared) == 5 and getattr(owner, "redispatch_x", True) else result.dispatch_output
-        if call.hy4_replay:
-            # The input view belongs to a reusable buffer. A subsequent layer
-            # may overwrite it before the first layer's backward.
-            dispatch = x.detach().clone(memory_format=torch.contiguous_format)
-            call = replace(call, execution=None)
         if call.provider is not None:
             ctx.weight_shapes = tuple(t.shape for t in (w1, w2, *shared[1:3]))
             # Retain the autograd edges, but never pin or version-check overwritten slots.
@@ -293,7 +268,6 @@ class BalancedBF16Function(torch.autograd.Function):
                     call.save_type,
                     call.limit,
                     bool(shared),
-                    call.hy4_replay,
                     call.weight_version,
                     call.fp32_weight_grad,
                 )
@@ -311,27 +285,13 @@ class BalancedBF16Function(torch.autograd.Function):
             if ctx.rebuild is not None:
                 dispatch = ctx.rebuild(ids)
             has_replicas = call.has_replicas if call.online_plan is None else not call.online_plan.is_identity
-            tile_return = has_replicas and call.gradient_return == "tile"
-            in_kernel_restore = (
-                tile_return
-                and not call.hy4_replay
-                and owner.physical_slots > owner.home_experts
-                and bool(getattr(owner, "in_kernel_backward_restore", False))
-            )
+            tile_return = has_replicas
+            in_kernel_restore = has_replicas and owner.physical_slots > owner.home_experts
             compact = call.direct_home and owner.physical_slots > owner.home_experts
             execution_w1, execution_w2 = owner._get_shared_execution_weights(_w1, _w2, compact=compact)
-            if owner.physical_slots > owner.home_experts:
-                if in_kernel_restore:
-                    if not compact:
-                        execution_w1[: owner.home_experts].copy_(_w1)
-                        execution_w2[: owner.home_experts].copy_(_w2)
-                    if call.peer_home_weights is None:
-                        owner._balance.publish_weights(_w1, _w2, physical_map)
-                elif has_replicas:
-                    owner._balance.restore_replica_weights(_w1, _w2, physical_map, execution_w1, execution_w2)
-                elif not compact:
-                    execution_w1[: owner.home_experts].copy_(_w1)
-                    execution_w2[: owner.home_experts].copy_(_w2)
+            if owner.physical_slots > owner.home_experts and not compact:
+                execution_w1[: owner.home_experts].copy_(_w1)
+                execution_w2[: owner.home_experts].copy_(_w2)
             tile_args = (physical_map, owner._balance.base_offset, owner.home_experts) if tile_return else ()
             destinations = getattr(call, "weight_grad_out", None) or ()
             routed_destinations = destinations[:2]
@@ -339,8 +299,6 @@ class BalancedBF16Function(torch.autograd.Function):
             dw_dtype = torch.float32 if call.fp32_weight_grad else torch.bfloat16
             shared_grads = ()
             options = {"fp32_weight_grad": call.fp32_weight_grad}
-            if call.hy4_replay:
-                options["source_replay"] = True
             if shared:
                 source_x, sw1, sw2, _ = shared
                 shared_grads = (
@@ -396,8 +354,6 @@ class BalancedBF16Function(torch.autograd.Function):
                 dw1 = dw2 = None
             elif tile_return:
                 dw1, dw2 = result.dw1, result.dw2
-            elif has_replicas:
-                dw1, dw2 = owner._balance.reduce_gradients(result.dw1, result.dw2, physical_map)
             else:
                 dw1, dw2 = result.dw1[: owner.home_experts], result.dw2[: owner.home_experts]
             if shared_destinations:

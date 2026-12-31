@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Fault-inject the actual device poll loop from the locked release build."""
 
 import hashlib

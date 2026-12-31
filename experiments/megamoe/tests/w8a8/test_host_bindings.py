@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Check the unified W8A8 pybind protocol without importing CANN."""
 
 from pathlib import Path

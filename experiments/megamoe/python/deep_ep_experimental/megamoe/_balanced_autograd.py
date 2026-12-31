@@ -13,9 +13,9 @@ from ._rank_plan import RANK_PLANNERS
 
 @torch.no_grad()
 def prepare_execution(
-    owner, has_replicas, physical_map, w1, w2, *, direct_home=False, peer_home_weights=None, hy4_replay=False
+    owner, has_replicas, physical_map, w1, w2, *, direct_home=False, peer_home_weights=None, preload_replicas=False
 ):
-    if hy4_replay:
+    if preload_replicas:
         # The online planner fills physical_map after allocation. Restore only
         # the mapped slots on the caller stream once the plan is admitted.
         w1e, w2e = owner._get_shared_execution_weights(w1, w2, compact=True)
@@ -65,13 +65,14 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
                 w2,
                 direct_home=call.direct_home,
                 peer_home_weights=call.peer_home_weights,
+                preload_replicas=call.training.preload_replicas,
             )
         except Exception as failure:
             error = str(failure)
         collective_check(owner.group, "balanced execution buffers", error)
     execution_w1, execution_w2, ready, descriptor = execution
     pulls_weights = getattr(b, "_replica_weight_udma", False)
-    if call.hy4_replay:
+    if call.training.preload_replicas:
         if call.has_replicas:
             owner._balance.restore_replica_weights(w1, w2, physical_map, execution_w1, execution_w2)
     elif (
@@ -91,6 +92,8 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
         if len(shared_weights) > 2 and shared_weights[3] is not None:
             shared.append(shared_weights[3])
     options = {}
+    if call.shared_limit is not None:
+        options["shared_activation_clamp"] = call.shared_limit
     if call.direct_home:
         options["home_weights"] = [w1, w2]
         if (
@@ -126,7 +129,9 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
         call.limit,
         call.save_type,
         False,
-        b.save_dispatched_x and not call.hy4_replay and not (shared and getattr(owner, "redispatch_x", True)),
+        b.save_dispatched_x
+        and not call.training.source_replay
+        and not (shared and getattr(owner, "redispatch_x", True)),
         descriptor,
         shared,
         **options,
@@ -149,7 +154,7 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
     for tensor in (physical_ids, physical_map, ready, descriptor, execution_w1, execution_w2, w1, w2):
         if tensor is not None:
             tensor.record_stream(caller)
-    return result, shared
+    return result, shared, async_fast
 
 
 def _recover_weights(ctx):
@@ -198,14 +203,15 @@ def _recover_weights(ctx):
 class BalancedBF16Function(torch.autograd.Function):
     @staticmethod
     def forward(ctx, owner, native, call, physical_ids, physical_map, x, p, w1, w2, out, *shared_weights):
-        result, shared = forward_call(
+        result, shared, ctx.async_fast = forward_call(
             owner, native, call, physical_ids, physical_map, x, p, w1, w2, out, shared_weights
         )
         dispatch = x if len(shared) == 5 and getattr(owner, "redispatch_x", True) else result.dispatch_output
-        if call.hy4_replay:
+        if call.training.source_replay:
             # The input view belongs to a reusable buffer. A subsequent layer
             # may overwrite it before the first layer's backward.
             dispatch = x.detach().clone(memory_format=torch.contiguous_format)
+        if call.training.preload_replicas:
             call = replace(call, execution=None)
         if call.provider is not None:
             ctx.weight_shapes = tuple(t.shape for t in (w1, w2, *shared[1:3]))
@@ -218,7 +224,9 @@ class BalancedBF16Function(torch.autograd.Function):
             shared[3] = None
         ctx.owner, ctx.native, ctx.call = owner, native, call
         ctx.sequence = owner._sequence
-        ctx.rebuild = None if owner._buffer.save_dispatched_x else owner.dispatch_rebuilder
+        ctx.rebuild = (
+            None if owner._buffer.save_dispatched_x or call.training.source_replay else owner.dispatch_rebuilder
+        )
         # Home tensors also retain autograd's version checking: an optimizer
         # update between this forward and its backward must not go unnoticed.
         # Reusable replica weight buffers are NOT retained across invocations;
@@ -285,6 +293,7 @@ class BalancedBF16Function(torch.autograd.Function):
             # Catch stale parameters and different microbatch backward order on
             # every rank before any rank enters a device collective.
             from ._rank_plan import rank_control
+
             signature = (
                 None
                 if error
@@ -292,14 +301,16 @@ class BalancedBF16Function(torch.autograd.Function):
                     ctx.sequence,
                     call.save_type,
                     call.limit,
+                    call.shared_limit,
                     bool(shared),
-                    call.hy4_replay,
+                    call.training,
                     call.weight_version,
                     call.fp32_weight_grad,
                 )
             )
             if owner.planner in RANK_PLANNERS:
-                if getattr(owner, "async_dispatch", False) and call.provider is None:
+                # A requested async dispatch may have fallen back to synchronous admission.
+                if ctx.async_fast and call.provider is None:
                     if error is not None:
                         raise ValueError(error)
                 else:
@@ -314,7 +325,8 @@ class BalancedBF16Function(torch.autograd.Function):
             tile_return = has_replicas and call.gradient_return == "tile"
             in_kernel_restore = (
                 tile_return
-                and not call.hy4_replay
+                and not call.training.preload_replicas
+                and not call.training.expert_backward_pipeline
                 and owner.physical_slots > owner.home_experts
                 and bool(getattr(owner, "in_kernel_backward_restore", False))
             )
@@ -339,7 +351,7 @@ class BalancedBF16Function(torch.autograd.Function):
             dw_dtype = torch.float32 if call.fp32_weight_grad else torch.bfloat16
             shared_grads = ()
             options = {"fp32_weight_grad": call.fp32_weight_grad}
-            if call.hy4_replay:
+            if call.training.source_replay:
                 options["source_replay"] = True
             if shared:
                 source_x, sw1, sw2, _ = shared
@@ -360,6 +372,9 @@ class BalancedBF16Function(torch.autograd.Function):
                 if ctx.separate:
                     shared_dx = torch.empty_like(shared[0])
                     options["shared"].extend((shared_dy.contiguous(), shared_dx))
+            mask = call.training.expert_backward_mask
+            if call.training.expert_backward_pipeline and mask != 7:
+                options["expert_backward_mask"] = mask
             if compact:
                 options["home_weights"] = [_w1, _w2]
                 options["compact_replica_weights"] = True
@@ -367,8 +382,13 @@ class BalancedBF16Function(torch.autograd.Function):
                 options["restore_replicas_in_kernel"] = True
             if call.peer_home_weights is not None:
                 options["peer_home_weights"] = call.peer_home_weights
-            if routed_destinations:
+            # Identity plans omit the gradient map. The kernel then writes all physical
+            # slots, while caller-provided gradient destinations only cover the homes.
+            copy_homes = bool(routed_destinations) and not tile_return and owner.physical_slots > owner.home_experts
+            if routed_destinations and not copy_homes:
                 options["weight_grad_out"] = list(routed_destinations)
+            if call.shared_limit is not None:
+                options["shared_activation_clamp"] = call.shared_limit
             result = ctx.native.backward(
                 contiguous_dy,
                 p,
@@ -388,8 +408,12 @@ class BalancedBF16Function(torch.autograd.Function):
                 from ._shared_training import restore_grads
 
                 restore_grads(ctx.restore, shared_grads)
-            if destinations:
-                torch.autograd.graph.increment_version(destinations)
+            if copy_homes:
+                for dst, grad in zip(routed_destinations, (result.dw1, result.dw2)):
+                    dst.copy_(grad[: owner.home_experts])
+            native_destinations = shared_destinations if copy_homes else destinations
+            if native_destinations:
+                torch.autograd.graph.increment_version(native_destinations)
             # This is an EP SUM, not an average over replicas. The owner-only
             # shapes match the original Parameters and PyTorch accumulates GA.
             if routed_destinations:

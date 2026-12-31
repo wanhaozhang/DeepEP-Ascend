@@ -4,6 +4,7 @@
 #include <torch/extension.h>
 #include <torch_npu/csrc/aten/common/from_blob.h>
 #include "plan.hpp"
+#include "mega_moe_bf16_tiling.hpp"
 #include "host_utils.hpp"
 #include "balance.hpp"
 #include "kernels/mega_moe/common/moonep_rank_layout.hpp"
@@ -37,8 +38,9 @@ static void StageMxReplica(const std::vector<torch::Tensor>& src, const std::vec
         const auto& a = src[i];
         const auto& b = dst[i];
         TORCH_CHECK(a.device() == device && b.device() == device && a.is_contiguous() && b.is_contiguous() &&
-                    a.sizes() == b.sizes() && a.scalar_type() == b.scalar_type() && a.element_size() == 1 &&
-                    a.numel() > 0 && a.numel() % 32 == 0, "Invalid MXFP8 staging plane");
+                        a.sizes() == b.sizes() && a.scalar_type() == b.scalar_type() && a.element_size() == 1 &&
+                        a.numel() > 0 && a.numel() % 32 == 0,
+                    "Invalid MXFP8 staging plane");
         args.sources[i] = reinterpret_cast<uint64_t>(a.data_ptr());
         args.destinations[i] = reinterpret_cast<uint64_t>(b.data_ptr());
         args.bytes[i] = a.numel();
@@ -65,6 +67,7 @@ namespace py = pybind11;
 PYBIND11_MODULE(_C, module)
 {
     module.attr("api_protocol") = 17;
+    module.attr("bf16_shared_pipeline") = bool(DEEPEP_MEGAMOE_BUILD_BF16_TRAIN);
     module.attr("build_mode") = DEEPEP_MEGAMOE_BUILD_MODE;
     module.attr("inference_enabled") = bool(DEEPEP_MEGAMOE_BUILD_INFERENCE);
     module.attr("w8a8_training_enabled") = bool(DEEPEP_MEGAMOE_BUILD_W8A8_TRAIN);
@@ -92,8 +95,8 @@ PYBIND11_MODULE(_C, module)
                                             const std::vector<int64_t>& shape, torch::ScalarType dtype,
                                             const py::capsule& capsule) {
         auto owner = *capsule.get_pointer<std::shared_ptr<void>>();
-        return at_npu::native::from_blob(reinterpret_cast<void*>(address), shape,
-                                         [owner = std::move(owner)](void*) {}, like.options().dtype(dtype));
+        return at_npu::native::from_blob(
+            reinterpret_cast<void*>(address), shape, [owner = std::move(owner)](void*) {}, like.options().dtype(dtype));
     });
     module.attr("bf16_default_udma_stages") = MegaMoeTransport::kBF16Default;
     module.attr("w8a8_default_udma_stages") = MegaMoeTransport::kW8A8Default;
@@ -113,8 +116,8 @@ PYBIND11_MODULE(_C, module)
     module.def("rank_window_size", [](uint32_t world, uint32_t home) {
         return MegaMoeBalance::RankWindow(world, world == 8 ? MegaMoeBalance::kMaxHomeExperts : home).bytes;
     });
-    module.def("rank_planner_window_size", &deepep::megamoe::bf16::rank_planner_window_size,
-               py::arg("world"), py::arg("home_experts"));
+    module.def("rank_planner_window_size", &deepep::megamoe::bf16::rank_planner_window_size, py::arg("world"),
+               py::arg("home_experts"));
     module.attr("max_balance_ep_ranks") = MegaMoeBalance::kMaxWorld;
     module.def("bf16_balance_buffer_size", &deepep::megamoe::bf16::balance_buffer_size, py::arg("world"),
                py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"), py::arg("replica_slots"),
@@ -128,9 +131,9 @@ PYBIND11_MODULE(_C, module)
              py::arg("address"), py::arg("bytes"), py::arg("base_offset"), py::arg("rank"), py::arg("world"),
              py::arg("like"), py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"),
              py::arg("replica_slots"), py::arg("zero_copy_weights") = false, py::arg("grad_element_bytes") = 4U)
-        .def("enable_rank_planner", &BalancePlan::enable_rank_planner,
-             py::arg("cost_ns") = std::vector<int64_t>{}, py::arg("planner_mode") = 0,
-             py::arg("locality_quota") = false, py::arg("fp32_dw") = true, py::arg("has_shared") = true)
+        .def("enable_rank_planner", &BalancePlan::enable_rank_planner, py::arg("cost_ns") = std::vector<int64_t>{},
+             py::arg("planner_mode") = 0, py::arg("locality_quota") = false, py::arg("fp32_dw") = true,
+             py::arg("has_shared") = true)
         .def("set_v4_options", &BalancePlan::set_v4_options, py::arg("planner_mode"), py::arg("locality_quota"),
              py::arg("fp32_dw") = true, py::arg("has_shared") = true)
         .def("rank_control", &BalancePlan::rank_control)
@@ -138,9 +141,9 @@ PYBIND11_MODULE(_C, module)
         .def("rank_plan", &BalancePlan::rank_plan, py::arg("ids"), py::arg("physical"), py::arg("mapping"),
              py::arg("work"), py::arg("capacity"), py::arg("proportional") = false, py::arg("fixed_owner") = false,
              py::arg("planner_mode") = -1, py::arg("locality_quota") = false, py::arg("fp32_dw") = true,
-             py::arg("has_shared") = true, py::arg("signature") = c10::nullopt,
-             py::arg("probabilities") = c10::nullopt, py::arg("rank_prefix") = false,
-             py::arg("integrated_admission") = false, py::arg("trap_on_failure") = false)
+             py::arg("has_shared") = true, py::arg("signature") = c10::nullopt, py::arg("probabilities") = c10::nullopt,
+             py::arg("rank_prefix") = false, py::arg("integrated_admission") = false,
+             py::arg("trap_on_failure") = false)
 #if DEEPEP_MEGAMOE_BUILD_BF16_TRAIN
         .def("moonep_plus", &BalancePlan::moonep_plus)
         .def("publish_weights", &BalancePlan::publish_weights, py::arg("weight1"), py::arg("weight2"),
@@ -188,12 +191,10 @@ PYBIND11_MODULE(_C, module)
     module.def("flexbal_pipeline_masks", [] {
         return py::make_tuple(deepep::megamoe::flexForwardMask.load(), deepep::megamoe::flexBackwardMask.load());
     });
-    module.def("flexbal_forward_transport_flags", [] {
-        return deepep::megamoe::flexForwardTransportFlags.load(std::memory_order_relaxed);
-    });
-    module.def("flexbal_backward_transport_flags", [] {
-        return deepep::megamoe::flexBackwardTransportFlags.load(std::memory_order_relaxed);
-    });
+    module.def("flexbal_forward_transport_flags",
+               [] { return deepep::megamoe::flexForwardTransportFlags.load(std::memory_order_relaxed); });
+    module.def("flexbal_backward_transport_flags",
+               [] { return deepep::megamoe::flexBackwardTransportFlags.load(std::memory_order_relaxed); });
     module.def("_stage_mx_replica", &StageMxReplica);
     module.def("w8a8_training_buffer_size", &deepep::megamoe::w8a8_training_buffer_size, py::arg("ep"),
                py::arg("experts"), py::arg("tokens"), py::arg("topk"), py::arg("hidden"),
@@ -280,21 +281,24 @@ PYBIND11_MODULE(_C, module)
              py::arg("source_replay") = false, py::arg("token_pair") = std::vector<torch::Tensor>{},
              py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default,
              py::arg("transpose_weight_grad") = false, py::arg("fp32_weight_grad") = true,
-             py::arg("weight_grad_out") = std::vector<torch::Tensor>{},
-             py::arg("balance_map") = c10::nullopt, py::arg("balance_offset") = 0, py::arg("balance_epoch") = 0,
-             py::arg("replica") = c10::nullopt, py::arg("home_weights") = std::vector<torch::Tensor>{},
-             py::arg("flexbal_fast_path") = false, py::arg("route_weights_from_maps") = false,
-             py::arg("token_pitch_rows") = 0);
+             py::arg("weight_grad_out") = std::vector<torch::Tensor>{}, py::arg("balance_map") = c10::nullopt,
+             py::arg("balance_offset") = 0, py::arg("balance_epoch") = 0, py::arg("replica") = c10::nullopt,
+             py::arg("home_weights") = std::vector<torch::Tensor>{}, py::arg("flexbal_fast_path") = false,
+             py::arg("route_weights_from_maps") = false, py::arg("token_pitch_rows") = 0);
 #endif
 #endif
 
 #if DEEPEP_MEGAMOE_BUILD_BF16_TRAIN
     module.attr("balance_protocol") = 4;
+    module.attr("bf16_training_options_protocol") = 1;
+    module.attr("bf16_expert_backward_mask") = kExpertBackwardStageMask;
     module.attr("_k3_balanced_situ") = 1;
     module.attr("bf16_forward_schedule") = 0;
     module.def("bf16_buffer_size", &deepep::megamoe::bf16::buffer_size, py::arg("max_tokens"), py::arg("hidden"),
                py::arg("intermediate"), py::arg("topk"), py::arg("world"), py::arg("local_experts"),
-               py::arg("max_recv"), py::arg("need_grad") = true);
+               py::arg("max_recv"), py::arg("need_grad") = true, py::arg("ranks_per_node") = 0,
+               py::arg("source_replay") = false, py::arg("expert_backward_pipeline") = false,
+               py::arg("x_relay") = false);
     using deepep::megamoe::bf16::BackwardResult;
     using deepep::megamoe::bf16::BF16Plan;
     using deepep::megamoe::bf16::ForwardResult;
@@ -318,10 +322,11 @@ PYBIND11_MODULE(_C, module)
         .def("_release", &BF16SessionContext::release);
     py::class_<BF16Plan>(module, "BF16Plan")
         .def(py::init<uintptr_t, int64_t, int, int, torch::Tensor, bool, int, uint32_t, uint32_t,
-                      c10::optional<std::shared_ptr<BF16SessionContext>>>(),
+                      c10::optional<std::shared_ptr<BF16SessionContext>>, bool, bool, bool>(),
              py::arg("address"), py::arg("bytes"), py::arg("rank"), py::arg("world_size"), py::arg("like"),
              py::arg("weight_before_gmm2"), py::arg("ranks_per_node") = 0, py::arg("udma_stages") = 0U,
-             py::arg("udma_qps") = 0U, py::arg("context") = c10::nullopt)
+             py::arg("udma_qps") = 0U, py::arg("context") = c10::nullopt, py::arg("source_replay") = false,
+             py::arg("expert_backward_pipeline") = false, py::arg("x_relay") = false)
         .def_property_readonly("_context", &BF16Plan::session_context)
         .def("_use_k3_situ", &BF16Plan::UseKimiSiTU)
         .def("prepare", &BF16Plan::prepare)
@@ -333,7 +338,8 @@ PYBIND11_MODULE(_C, module)
              py::arg("home_weights") = std::vector<torch::Tensor>{}, py::arg("planner_status") = c10::nullopt,
              py::arg("compact_replica_weights") = false, py::arg("rank_planner") = nullptr,
              py::arg("planner_inputs") = std::vector<torch::Tensor>{}, py::arg("planner_signature") = 0,
-             py::arg("rank_proportional") = false, py::arg("rank_prefix") = false, py::arg("async_planner") = false)
+             py::arg("rank_proportional") = false, py::arg("rank_prefix") = false, py::arg("async_planner") = false,
+             py::arg("shared_activation_clamp") = c10::nullopt)
         .def("backward", &BF16Plan::backward, py::arg("grad_y"), py::arg("topk_weights"), py::arg("weight1"),
              py::arg("weight2"), py::arg("counts"), py::arg("saved_state"), py::arg("dispatch_output"),
              py::arg("max_recv_tokens"), py::arg("swiglu_limit"), py::arg("save_gmm1_output"), py::arg("capture_timer"),
@@ -342,7 +348,8 @@ PYBIND11_MODULE(_C, module)
              py::arg("source_replay") = false, py::arg("home_weights") = std::vector<torch::Tensor>{},
              py::arg("compact_replica_weights") = false, py::arg("restore_replicas_in_kernel") = false,
              py::arg("peer_home_weights") = c10::nullopt, py::arg("weight_grad_out") = c10::nullopt,
-             py::arg("fp32_weight_grad") = true)
+             py::arg("fp32_weight_grad") = true, py::arg("shared_activation_clamp") = c10::nullopt,
+             py::arg("expert_backward_mask") = 7)
         .def("close", &BF16Plan::close);
 #endif
     module.def("ffts_config", [] { return shmemx_get_ffts_config(); });

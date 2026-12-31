@@ -102,9 +102,11 @@ def prepare_plan(b, bs, limit, save_type, inputs=None):
     if not b.need_grad:
         mode = "none"
     k3_situ = getattr(b, "_k3_situ", False)
+    training = getattr(b, "_training_options", None)
     pre_gmm2 = bool(getattr(b, "route_weight_before_gmm2", b.need_grad))
     key = (
         k3_situ,
+        training,
         bs,
         b.hidden,
         b.intermediate_hidden,
@@ -137,6 +139,7 @@ def prepare_plan(b, bs, limit, save_type, inputs=None):
             pre_gmm2,
             b.ranks_per_node,
             **transport,
+            **(training.native_kwargs() if training else {}),
         )
         if k3_situ:
             plan._use_k3_situ()
@@ -284,9 +287,7 @@ def run(
                 or not dst.is_contiguous()
                 or dst.requires_grad
             ):
-                raise ValueError(
-                    f"weight_grad_out must match contiguous {dw_dtype} weights and not require gradients"
-                )
+                raise ValueError(f"weight_grad_out must match contiguous {dw_dtype} weights and not require gradients")
             ptr = dst.data_ptr()
             if any(ptr < end and ptr + dst.nbytes > start for start, end in used):
                 raise ValueError("weight_grad_out must not overlap inputs or other outputs")

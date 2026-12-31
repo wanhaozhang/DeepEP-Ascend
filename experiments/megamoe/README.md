@@ -5,8 +5,6 @@ Modified by Joyce_An 2026
 
 # MegaMoE
 
-[HY4-Flash BF16 融合训练优化、配置与验证](docs/hy4-flash-bf16.md)
-
 MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和结果归并。各路径共用 `deep_ep_experimental.megamoe` 包和 `SymmBuffer`，由 `mma_type` 选择计算类型。构建和多机批量测试脚本位于 [scripts/](scripts/)。
 
 | 路径 | `mma_type` | 公开接口 | 共享专家 |
@@ -19,6 +17,8 @@ BF16 与 W8A8 两条路径均已统一到 `SymmBuffer` + 单一 `_C` 扩展 + �
 - **训推一体**：推理（`need_grad=False`）默认使用后乘（`route_weight_before_gmm2=False`，通信与计算更轻）；显式传入 `route_weight_before_gmm2=True` 时切换为前乘，与对应路径的 Native 训练前向保持逐 bit 一致（W4A8 保持原有后乘推理不变）。
 - **负载均衡与非负载均衡统一**：BF16 与 W8A8 训练均通过 `SymmBuffer(..., need_grad=True, flexbal=False|True)` 切换 Native 与 FlexBal 路径，并共用 `bf16_mega_moe` / `fp8_fp4_mega_moe` / `mega_moe`。
 - **临时兼容层说明**：既有的 `BalancedBF16Buffer`、`balanced_bf16_mega_moe`、`fast_bf16_mega_moe` 仍作为临时兼容入口保留（转发至同一底层实现），**计划在后续正式版本合入前移除**，新接入请直接使用统一的 `SymmBuffer(..., mma_type="bf16xbf16", need_grad=True, flexbal=True)` 与 `bf16_mega_moe`。负载均衡算法与验收细节见 [负载均衡说明](docs/balancing.md)。
+
+BF16 在线比例规划使用交错流水，支持分别设置 `source_replay`、`expert_backward_pipeline` 和 `x_relay`。参见 [BF16 训练配置与验证](docs/bf16-balanced-training.md)。
 
 ## 训练构建模式与快速迭代
 
@@ -412,8 +412,7 @@ BF16 前反向在框架当前 NPU 流上执行。同一 `SymmBuffer` 切换调�
 
 | 调度 | Hp 空间 | 同一槽何时可覆盖 |
 | --- | --- | --- |
-| 模式 0，GMM1/GMM2 交错 | 与临时 X 等行数，独立存放 | 上一轮使用该槽的 Combine 全部发完，Dispatch 才能写下一轮 X。 |
-| 模式 1，GMM1/GMM2 分阶段 | 按完整接收容量分配 | 上一轮整行 Hp 就绪后可以覆盖 X。全部 SwiGLU tile 完成后 GMM2 接管循环槽，每次回绕等待上一轮 Combine 发完。 |
+| GMM1/GMM2 交错 | 与临时 X 等行数，独立存放 | 上一轮使用该槽的 Combine 全部发完，Dispatch 才能写下一轮 X。 |
 
 #### BF16 反向调度
 

@@ -16,6 +16,7 @@ from threading import RLock
 from dataclasses import dataclass
 import math
 import os
+import warnings
 
 from ascend_deepep._native import require_native
 from ascend_deepep._runtime import integer
@@ -50,8 +51,9 @@ class _BalancedCall:
     online_plan: object = None
     peer_home_weights: object = None
     rank_launch: tuple | None = None
-    hy4_replay: bool = False
+    training: api._TrainingOptions = api._TrainingOptions()
     weight_grad_out: tuple | None = None
+    shared_limit: float | None = None
     provider: object = None
     weight_version: int | None = None
     shared_width: int = 0
@@ -95,28 +97,73 @@ def _check_destinations(destinations, inputs):
         spans.append((begin, end))
 
 
-def _hy4_replay_enabled(owner, bs, online_rank, peer_home_weights):
-    """Schedule 0 with preloaded replicas, matching the native Hy4Pipe shape."""
-    b = owner._buffer
-    return (
-        online_rank
-        and getattr(owner, "_hy4_relay", False)
-        and b.ranks_per_node == 8
-        and not getattr(owner, "_k3_situ", False)
-        and owner.planner == "moonep_rank_proportional"
-        and owner.world_size == 64
-        and owner.home_experts == owner.replica_slots == 8
-        and bs == 8192
-        and owner.hidden == owner.intermediate_hidden == 1536
-        and owner.num_topk == 16
-        and owner.gmm1_save_type == "none"
-        and owner.gradient_return == "tile"
-        and not owner.fuse_shared_and_redispatch
-        and peer_home_weights is None
-        and b.save_dispatched_x
-        and b._udma_stages == 31
-        and not b._replica_weight_udma
-    )
+def _expert_stages(pipeline, stages):
+    if stages is None:
+        return None
+    if not pipeline or not isinstance(stages, (list, tuple)) or not stages:
+        raise ValueError("expert_backward_stages requires expert_backward_pipeline and a nonempty list of stages")
+    if any(not isinstance(name, str) or name not in api._EXPERT_STAGE_BITS for name in stages):
+        raise ValueError(f"expert_backward_stages accepts only {', '.join(api._EXPERT_STAGE_BITS)}")
+    if "dx" not in stages and any(api._EXPERT_STAGE_BITS[name] > 4 for name in stages):
+        raise ValueError("additional overlap stages require dx in expert_backward_stages")
+    if len(set(stages)) != len(stages):
+        raise ValueError("duplicate expert_backward_stages entry")
+    return tuple(stages)
+
+
+def _require_training_protocol(protocol):
+    if protocol != 1:
+        raise RuntimeError("Rebuild the complete wheel with BF16 training options protocol 1")
+
+
+def _training_options(
+    source_replay,
+    expert_backward_pipeline,
+    x_relay,
+    *,
+    fused,
+    redispatch_x,
+    compact_replica_weights,
+    expert_backward_stages,
+    async_dispatch,
+    planner,
+    need_grad,
+    save_mode,
+    gradient_return,
+    udma_stages,
+    replica_weight_udma,
+    zero_copy,
+    world,
+    ranks_per_node,
+):
+    # Fused experts use the shared replay protocol even when weights are preloaded.
+    for name, value in (
+        ("compact_replica_weights", compact_replica_weights),
+        ("source_replay", source_replay),
+        ("expert_backward_pipeline", expert_backward_pipeline),
+        ("x_relay", x_relay),
+    ):
+        if type(value) is not bool:
+            raise TypeError(f"{name} must be bool")
+    stages = _expert_stages(expert_backward_pipeline, expert_backward_stages)
+    options = api._TrainingOptions(source_replay, expert_backward_pipeline, x_relay, compact_replica_weights, stages)
+    if not any(options):
+        return options
+    if compact_replica_weights and not fused:
+        raise ValueError("compact_replica_weights requires shared fusion; source_replay already uses compact weights")
+    if fused and (source_replay or x_relay or not redispatch_x or async_dispatch):
+        raise ValueError(
+            "shared fusion training options require redispatch_x without source_replay, x_relay or async_dispatch"
+        )
+    if planner != "moonep_rank_proportional" or zero_copy or replica_weight_udma:
+        raise ValueError("training options require online proportional planning without VMM or weight UDMA")
+    if not need_grad or save_mode != "none" or gradient_return != "tile":
+        raise ValueError("training options require gradients, gmm1_save_type='none' and tile gradients")
+    if udma_stages not in (None, 31):
+        raise ValueError("training options require udma_stages=31")
+    if x_relay and not (0 < ranks_per_node < world and world % ranks_per_node == 0):
+        raise ValueError("x_relay requires ranks_per_node dividing EP across at least two nodes")
+    return options
 
 
 def vmm_granularity() -> int:
@@ -178,6 +225,20 @@ def remap_routes_device(logical_ids, plan: FixedOwnerPlan, source_rank: int):
 class BalancedBF16Buffer(api.SymmBuffer):
     """Balanced BF16 training buffer (returned by ``SymmBuffer(mma_type='bf16xbf16', flexbal=True)``).
 
+    ``num_experts`` is logical. ``x``, ``topk_idx``, and ``topk_weights`` retain
+    the ordinary BF16 API meanings; users never provide physical parameters.
+    Only canonical contiguous BF16 [L,2F,H]/[L,H,F] weights are accepted.
+    All forwards/backwards/destruction must occur in the same order on all ranks.
+    Forward replica weights use MTE by default. Set ``replica_weight_udma=True``
+    to request asynchronous UDMA GET when ForwardDispatch UDMA and spare QPs are available.
+
+    redispatch_x controls the existing fused shared-expert path only.
+    expert_backward_pipeline defaults to swiglu, dw and dx. Pass an explicit
+    expert_backward_stages list to select stages. All additional overlap
+    stages are opt-in and require dx. Fused redispatch can independently
+    preload compact_replica_weights. source_replay and x_relay are non-fused only.
+    Set the same options on every rank when constructing the buffer.
+
     NOTE: Direct instantiation via ``BalancedBF16Buffer(...)`` / ``BalancedBF16Buffer.fast(...)``
     is retained as a temporary compatibility shim and is planned for removal before the official
     release merge; prefer ``SymmBuffer(..., mma_type="bf16xbf16", need_grad=True, flexbal=True)``
@@ -214,6 +275,11 @@ class BalancedBF16Buffer(api.SymmBuffer):
         save_dispatched_x: bool = True,
         fuse_shared_and_redispatch: bool | None = None,
         redispatch_x: bool = True,
+        source_replay: bool = False,
+        expert_backward_pipeline: bool = False,
+        expert_backward_stages: tuple[str, ...] | list[str] | None = None,
+        compact_replica_weights: bool = False,
+        x_relay: bool = False,
         gradient_return: str = "tile",
         in_kernel_backward_restore: bool = True,
         zero_copy_home_weights: bool = False,
@@ -261,12 +327,11 @@ class BalancedBF16Buffer(api.SymmBuffer):
                 planner = "moonep_rank_proportional"
             else:
                 planner = "tile"
-        locality_quota = bool(locality_quota or flexbal_locality_quota)
         if fuse_shared_and_redispatch is None:
             fuse_shared_and_redispatch = bool(num_shared_experts)
         elif not fuse_shared_and_redispatch and num_shared_experts == 0:
             num_shared_experts = None
-        error = None
+        error = training = training_protocol = None
         try:
             if world not in _SUPPORTED_EP_SIZES:
                 raise ValueError("Balanced BF16 currently supports EP2/4/8/16/32/64/128")
@@ -337,18 +402,60 @@ class BalancedBF16Buffer(api.SymmBuffer):
                 raise ValueError("gmm1_save_type must be bf16, mxfp8, or none")
             if planner_mode not in _PLANNER_MODES:
                 raise ValueError(f"unknown planner_mode {planner_mode!r}; supported: {', '.join(_PLANNER_MODES)}")
-            if type(locality_quota) is not bool:
-                raise TypeError("locality_quota must be bool")
+            if type(locality_quota) is not bool or type(flexbal_locality_quota) is not bool:
+                raise TypeError("locality_quota and flexbal_locality_quota must be bool")
+            locality_quota = locality_quota or flexbal_locality_quota
+            # Migration diagnostic only. No execution or allocation option is read from the environment.
+            if rank == 0 and os.environ.get("HY4_P0_RELAY") not in (None, "", "off"):
+                warnings.warn(
+                    "HY4_P0_RELAY is ignored. Configure source_replay, expert_backward_pipeline and x_relay "
+                    "explicitly on all ranks before creating the buffer.",
+                    FutureWarning,
+                    stacklevel=2,
+                )
+            training = _training_options(
+                source_replay,
+                expert_backward_pipeline,
+                x_relay,
+                fused=fuse_shared_and_redispatch,
+                redispatch_x=redispatch_x,
+                compact_replica_weights=compact_replica_weights,
+                expert_backward_stages=expert_backward_stages,
+                async_dispatch=async_dispatch,
+                planner=planner,
+                need_grad=need_grad,
+                save_mode=gmm1_save_type,
+                gradient_return=gradient_return,
+                udma_stages=udma_stages,
+                replica_weight_udma=replica_weight_udma,
+                zero_copy=bool(symmetric_weight_layers),
+                world=world,
+                ranks_per_node=ranks_per_node,
+            )
+            # Report incompatible extensions through the same collective as invalid options.
+            ext = api._extension()
+            if getattr(ext, "balance_protocol", None) != 4:
+                raise RuntimeError("Rebuild the complete wheel from feature/megamoe-flexbal (balance protocol 4)")
+            training_protocol = getattr(ext, "bf16_training_options_protocol", 0)
+            if any(training):
+                _require_training_protocol(training_protocol)
+                if training.expert_backward_mask & ~getattr(ext, "bf16_expert_backward_mask", 7):
+                    raise RuntimeError("Rebuild the complete wheel for the selected expert_backward_stages")
+                if getattr(ext, "bf16_forward_schedule", None) != 0:
+                    raise ValueError("balanced training options require the interleaved BF16 wheel")
+                udma_stages = 31
+                # Per-expert dX needs dZ readiness in physical slot order, not
+                # the dynamic replica order used by in-kernel weight restore.
+                if training.preload_replicas or training.expert_backward_pipeline:
+                    in_kernel_backward_restore = False
             if type(async_dispatch) is not bool:
                 raise TypeError("async_dispatch must be bool")
-            relay = os.environ.get("HY4_P0_RELAY", "off")
-            if relay not in ("off", "x"):
-                raise ValueError("HY4_P0_RELAY must be off or x")
-            self._hy4_relay = relay == "x"
-        except (TypeError, ValueError) as failure:
+        except (TypeError, ValueError, RuntimeError, ImportError, FutureWarning) as failure:
             error = str(failure)
         signature = (
-            os.environ.get("HY4_P0_RELAY", "off"),
+            training,
+            # A shared-only call can request a separate clamp after construction.
+            training_protocol if fuse_shared_and_redispatch else None,
             num_experts,
             num_max_tokens_per_rank,
             num_topk,
@@ -381,9 +488,6 @@ class BalancedBF16Buffer(api.SymmBuffer):
         if symmetric_weight_layers:
             signature += (symmetric_weight_layers,)
         collective_check(group, "balanced configuration", error, signature)
-        ext = api._extension()
-        if getattr(ext, "balance_protocol", None) != 4:
-            raise RuntimeError("Rebuild the complete wheel from feature/megamoe-flexbal (balance protocol 4)")
         if world > 8:
             error = None
             if world > getattr(ext, "max_balance_ep_ranks", 8):
@@ -420,7 +524,10 @@ class BalancedBF16Buffer(api.SymmBuffer):
             max_recv_tokens=max_recv_tokens,
             ranks_per_node=ranks_per_node,
             timeout=timeout,
-            save_dispatched_x=save_dispatched_x and not (fuse_shared_and_redispatch and redispatch_x),
+            save_dispatched_x=save_dispatched_x
+            and not (fuse_shared_and_redispatch and redispatch_x)
+            and not training.source_replay,
+            _training_options=training,
             _extra_symmetric_bytes=int(extra),
             udma_stages=udma_stages,
             _reserve_replica_weight_qps=replica_slots > 0,
@@ -496,6 +603,26 @@ class BalancedBF16Buffer(api.SymmBuffer):
         # BalancePlan initializes its own suffix control; no rank may enter
         # publish while a peer can still be clearing that control region.
         b._runtime.barrier()
+
+    @property
+    def source_replay(self):
+        return self._buffer._training_options.source_replay
+
+    @property
+    def expert_backward_pipeline(self):
+        return self._buffer._training_options.expert_backward_pipeline
+
+    @property
+    def expert_backward_stages(self):
+        return self._buffer._training_options.expert_backward_stages
+
+    @property
+    def compact_replica_weights(self):
+        return self._buffer._training_options.compact_replica_weights
+
+    @property
+    def x_relay(self):
+        return self._buffer._training_options.x_relay
 
     @property
     def symmetric_buffer_bytes(self):
@@ -821,6 +948,7 @@ def balanced_bf16_mega_moe(
     weight_grad_out=None,
     shared_x=None,
     shared_out=None,
+    shared_activation_clamp=None,
     backward_weights_provider=None,
     weight_version=None,
     weight_layout="canonical",
@@ -831,6 +959,7 @@ def balanced_bf16_mega_moe(
     prefer the unified ``bf16_mega_moe(...)`` with ``SymmBuffer(mma_type="bf16xbf16", flexbal=True)``.
 
     Planning changes physical destinations without changing logical routing.
+    shared_activation_clamp inherits activation_clamp by default. Set it to 0 to disable shared clipping.
     Set weight_layout="megatron" for routed [E,H,2F], [E,F,H] storage.
     A single shared expert accepts either orientation, inferred from both matrices.
     Optional backward_weights_provider() returns ((w1,w2), (sw1,sw2) or None).
@@ -854,7 +983,22 @@ def balanced_bf16_mega_moe(
         shared_weights, shared_width, extra = (), 0, ()
         separate = shared_x is not None or shared_out is not None
         fused = owner.fuse_shared_and_redispatch
+        training = getattr(b, "_training_options", api._TrainingOptions())
+        preload = training.preload_replicas
         try:
+            if any(training):
+                if plan is not None or peer_home_weights is not None or k3_situ:
+                    raise ValueError("balanced training options require online planning without fixed or peer weights")
+                if (
+                    owner.planner != "moonep_rank_proportional"
+                    or owner.gradient_return != "tile"
+                    or owner.gmm1_save_type != "none"
+                ):
+                    raise ValueError("recreate the balanced buffer before changing its training configuration")
+                if fused and (training.source_replay or training.x_relay or not owner.redispatch_x):
+                    raise ValueError("shared fusion requires native redispatch_x")
+                if training.source_replay and owner.dispatch_rebuilder is not None:
+                    raise ValueError("clear dispatch_rebuilder when source_replay is enabled")
             b._runtime.ensure_alive()
             if not isinstance(y, torch.Tensor) or y.ndim != 2 or y.dtype != torch.bfloat16:
                 raise ValueError("y must be BF16 [B,H]")
@@ -871,6 +1015,10 @@ def balanced_bf16_mega_moe(
             if weight_layout not in ("canonical", "megatron"):
                 raise ValueError("weight_layout must be canonical or megatron")
             megatron = weight_layout == "megatron"
+            if megatron and (preload or training.expert_backward_pipeline):
+                raise ValueError(
+                    "source_replay, compact weights and expert_backward_pipeline require canonical routed weights"
+                )
             a, d = _weight_shapes(home, h, f, megatron)
             shared_megatron = False
             for name, weight, shape in (("W1", l1_weights, a), ("W2", l2_weights, d)):
@@ -931,13 +1079,25 @@ def balanced_bf16_mega_moe(
             if k3_situ and (activation_clamp is not None or fused or owner.gmm1_save_type != "bf16"):
                 raise ValueError("K3 SiTU requires unclipped BF16, with shared experts in MM")
             b._k3_situ = k3_situ
+            shared_limit = None
+            if shared_activation_clamp is not None:
+                shared_limit = float(shared_activation_clamp)
+                if not fused or shared_limit < 0 or not math.isfinite(c_float(shared_limit).value):
+                    raise ValueError("shared_activation_clamp requires shared fusion and a finite nonnegative float")
+                _require_training_protocol(getattr(api._extension(), "bf16_training_options_protocol", 0))
             limit = 0.0 if activation_clamp is None else float(activation_clamp)
             if limit < 0 or not math.isfinite(limit) or not math.isfinite(c_float(limit).value):
                 raise ValueError("activation_clamp must be a finite nonnegative float")
             gradients = torch.is_grad_enabled() and any(
                 t.requires_grad for t in (owner.x, owner.topk_weights, l1_weights, l2_weights, *shared_weights)
             )
-            if gradients and not fused and not b.save_dispatched_x and not callable(owner.dispatch_rebuilder):
+            if (
+                gradients
+                and not fused
+                and not training.source_replay
+                and not b.save_dispatched_x
+                and not callable(owner.dispatch_rebuilder)
+            ):
                 raise ValueError("set dispatch_rebuilder(physical_ids) before this forward")
             if gradients and not owner.need_grad:
                 raise ValueError("Use need_grad=True for differentiable balanced BF16")
@@ -998,6 +1158,7 @@ def balanced_bf16_mega_moe(
                 bs,
                 gradients,
                 limit,
+                shared_limit,
                 str(getattr(owner.topk_weights, "dtype", None)),
                 owner._sequence,
                 owner.gradient_return,
@@ -1015,14 +1176,15 @@ def balanced_bf16_mega_moe(
         online_rank = rank_mode and plan is None
         b._runtime.use_bf16_caller_stream()
         save_type = owner.gmm1_save_type if gradients else "none"
-        hy4_replay = error is None and _hy4_replay_enabled(owner, bs, online_rank, peer_home_weights)
-        call_key = (signature, online_rank, owner.planner, hy4_replay)
-        recompute_shared = fused and getattr(owner, "shared_gmm1_save_type", "bf16") == "none"
+        call_key = (signature, online_rank, owner.planner, training)
         direct_home = online_rank
+        recompute_shared = fused and getattr(owner, "shared_gmm1_save_type", "bf16") == "none"
         # Registered home weights need no host-side identity decision or publication.
         # Enqueue the planner on the caller stream and let the routed kernel check admission.
         async_home = bool(getattr(owner, "async_dispatch", False)) and peer_home_weights is not None
-        defer_status = direct_home and (fused or async_home)
+        # Preloaded replicas and the shared per-expert pipeline use the admitted map.
+        admit_first = preload or (fused and training.expert_backward_pipeline)
+        defer_status = direct_home and not admit_first and (fused or async_home)
         if online_rank and error is None:
             try:
                 owner._validate_inputs(bs, device_validation=True)
@@ -1041,7 +1203,7 @@ def balanced_bf16_mega_moe(
                     l2_weights,
                     direct_home=direct_home,
                     peer_home_weights=peer_home_weights,
-                    hy4_replay=hy4_replay,
+                    preload_replicas=preload,
                 )
             except Exception as failure:
                 error = str(failure)
@@ -1084,12 +1246,13 @@ def balanced_bf16_mega_moe(
                 placement if defer_status else None,
                 peer_home_weights,
                 rank_launch,
-                hy4_replay=hy4_replay,
+                training=training,
                 weight_grad_out=weight_grad_out,
                 provider=backward_weights_provider,
                 weight_version=weight_version,
                 shared_width=shared_width,
                 recompute_shared=recompute_shared,
+                shared_limit=shared_limit,
                 fp32_weight_grad=(dw_dtype == torch.float32),
             )
         else:
@@ -1117,6 +1280,7 @@ def balanced_bf16_mega_moe(
                     weight_version=weight_version,
                     shared_width=shared_width,
                     recompute_shared=recompute_shared,
+                    shared_limit=shared_limit,
                     fp32_weight_grad=(dw_dtype == torch.float32),
                 )
             except Exception as failure:
@@ -1166,6 +1330,7 @@ def fast_bf16_mega_moe(
     peer_home_weights=None,
     shared_x=None,
     shared_out=None,
+    shared_activation_clamp=None,
     backward_weights_provider=None,
     weight_version=None,
     weight_layout="canonical",
@@ -1194,6 +1359,7 @@ def fast_bf16_mega_moe(
             sym_buffer,
             plan=plan,
             activation_clamp=activation_clamp,
+            shared_activation_clamp=shared_activation_clamp,
             shared_l1_weights=shared_l1_weights,
             shared_l2_weights=shared_l2_weights,
             peer_home_weights=peer_home_weights,

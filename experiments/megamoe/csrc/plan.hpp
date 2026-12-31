@@ -56,8 +56,8 @@ struct W8A8ForwardState {
     torch::Tensor timer;
 };
 
-std::tuple<std::vector<torch::Tensor>, std::vector<torch::Tensor>, std::vector<torch::Tensor>>
-QuantizeSharedW8A8(const torch::Tensor& gateUp, const torch::Tensor& down);
+std::tuple<std::vector<torch::Tensor>, std::vector<torch::Tensor>, std::vector<torch::Tensor>> QuantizeSharedW8A8(
+    const torch::Tensor& gateUp, const torch::Tensor& down);
 
 // 一个 BS 对应一个准备好的计划；Python owner 保证同流串行复用及销毁顺序。
 class Plan {
@@ -68,8 +68,8 @@ public:
          bool variable_token_counts = false, c10::optional<torch::Tensor> workspace_hint = c10::nullopt,
          const std::string& backend = "mte", c10::optional<torch::Tensor> context_hint = c10::nullopt,
          int64_t shared_intermediate = 0, bool is_a4w4 = false, uint64_t ll_channels = 0, uint32_t protocol_bs = 0,
-         bool all_equal = false, uint32_t wave_rows = 0, bool prefix_capable = false,
-         bool w8a8_training = false, int64_t max_recv_tokens = 0, bool route_weight_before_gmm2 = false);
+         bool all_equal = false, uint32_t wave_rows = 0, bool prefix_capable = false, bool w8a8_training = false,
+         int64_t max_recv_tokens = 0, bool route_weight_before_gmm2 = false);
     ~Plan();
 
     std::tuple<torch::Tensor, torch::Tensor> forward(
@@ -84,8 +84,7 @@ public:
         c10::optional<torch::Tensor> x_fp4 = c10::nullopt, c10::optional<torch::Tensor> x_fp4_sf = c10::nullopt,
         c10::optional<torch::Tensor> rms_weight = c10::nullopt, double rms_eps = 1e-6, bool soft_clamp = false,
         const std::vector<torch::Tensor>& shared_mx = {}, uint32_t udma_stages = 0,
-        c10::optional<torch::Tensor> shared_x = c10::nullopt,
-        c10::optional<torch::Tensor> shared_out = c10::nullopt);
+        c10::optional<torch::Tensor> shared_x = c10::nullopt, c10::optional<torch::Tensor> shared_out = c10::nullopt);
 
     std::map<std::string, int64_t> flash_schedule() const;
     bool is_a4w4() const
@@ -148,9 +147,8 @@ public:
 private:
     void InitW8A8Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
                       int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node,
-                      uint64_t symmetric_address, int64_t symmetric_bytes,
-                      c10::optional<torch::Tensor> workspace_hint, bool w8a8_training, int64_t max_recv_tokens,
-                      bool route_weight_before_gmm2);
+                      uint64_t symmetric_address, int64_t symmetric_bytes, c10::optional<torch::Tensor> workspace_hint,
+                      bool w8a8_training, int64_t max_recv_tokens, bool route_weight_before_gmm2);
 
     std::tuple<torch::Tensor, torch::Tensor> ForwardW8A8Inference(
         torch::Tensor x, c10::optional<torch::Tensor> x_scales, torch::Tensor topk_ids, torch::Tensor topk_weights,
@@ -242,8 +240,8 @@ private:
 int64_t w8a8_backward_buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
                                   bool replay = false);
 torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int64_t rows, int64_t ffn, int64_t experts,
-                                int64_t topk, bool fp32_topk, bool backward, bool recompute,
-                                int64_t sharedElements = 0, bool flexbal = false);
+                                int64_t topk, bool fp32_topk, bool backward, bool recompute, int64_t sharedElements = 0,
+                                bool flexbal = false);
 
 }  // namespace deepep::megamoe
 
@@ -277,7 +275,10 @@ class BF16SessionContext {
 public:
     BF16SessionContext(const torch::Tensor& like, uintptr_t address, int64_t bytes, int rank, int world);
     uintptr_t data_ptr() const;
-    void release() { table_ = torch::Tensor(); }
+    void release()
+    {
+        table_ = torch::Tensor();
+    }
 
 private:
     friend class BF16Plan;
@@ -294,9 +295,13 @@ class BF16Plan {
 public:
     BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, torch::Tensor like, bool weight_before_gmm2,
              int ranks_per_node = 0, uint32_t udma_stages = 0, uint32_t udma_qps = 0,
-             c10::optional<std::shared_ptr<BF16SessionContext>> context = c10::nullopt);
+             c10::optional<std::shared_ptr<BF16SessionContext>> context = c10::nullopt, bool source_replay = false,
+             bool expert_backward_pipeline = false, bool x_relay = false);
     ~BF16Plan();
-    std::shared_ptr<BF16SessionContext> session_context() const { return context_; }
+    std::shared_ptr<BF16SessionContext> session_context() const
+    {
+        return context_;
+    }
 
     void UseKimiSiTU()
     {
@@ -316,24 +321,24 @@ public:
                           torch::Tensor weight1, torch::Tensor weight2, int64_t max_recv_tokens, double swiglu_limit,
                           const std::string& save_gmm1_output, bool capture_timer, bool save_dispatched_x = true,
                           c10::optional<torch::Tensor> replica_descriptor = c10::nullopt,
-                          const std::vector<torch::Tensor>& shared = {}, const std::vector<torch::Tensor>& home_weights = {},
+                          const std::vector<torch::Tensor>& shared = {},
+                          const std::vector<torch::Tensor>& home_weights = {},
                           c10::optional<torch::Tensor> planner_status = c10::nullopt,
                           bool compact_replica_weights = false, BalancePlan* rank_planner = nullptr,
                           const std::vector<torch::Tensor>& planner_inputs = {}, uint64_t planner_signature = 0,
-                          bool rank_proportional = false, bool rank_prefix = false, bool async_planner = false);
+                          bool rank_proportional = false, bool rank_prefix = false, bool async_planner = false,
+                          c10::optional<double> shared_activation_clamp = c10::nullopt);
 
-    BackwardResult backward(torch::Tensor grad_y, torch::Tensor topk_weights, torch::Tensor weight1,
-                            torch::Tensor weight2, torch::Tensor counts, torch::Tensor saved_state,
-                            torch::Tensor dispatch_output, int64_t max_recv_tokens, double swiglu_limit,
-                            const std::string& save_gmm1_output, bool capture_timer,
-                            c10::optional<torch::Tensor> physical_map = c10::nullopt,
-                            int64_t balance_offset = 0, int64_t home_experts = 0,
-                            const std::vector<torch::Tensor>& shared = {}, bool recompute_shared = false,
-                            bool source_replay = false, const std::vector<torch::Tensor>& home_weights = {},
-                            bool compact_replica_weights = false, bool restore_replicas_in_kernel = false,
-                            c10::optional<torch::Tensor> peer_home_weights = c10::nullopt,
-                            c10::optional<std::vector<torch::Tensor>> weight_grad_out = c10::nullopt,
-                            bool fp32_weight_grad = true);
+    BackwardResult backward(
+        torch::Tensor grad_y, torch::Tensor topk_weights, torch::Tensor weight1, torch::Tensor weight2,
+        torch::Tensor counts, torch::Tensor saved_state, torch::Tensor dispatch_output, int64_t max_recv_tokens,
+        double swiglu_limit, const std::string& save_gmm1_output, bool capture_timer,
+        c10::optional<torch::Tensor> physical_map = c10::nullopt, int64_t balance_offset = 0, int64_t home_experts = 0,
+        const std::vector<torch::Tensor>& shared = {}, bool recompute_shared = false, bool source_replay = false,
+        const std::vector<torch::Tensor>& home_weights = {}, bool compact_replica_weights = false,
+        bool restore_replicas_in_kernel = false, c10::optional<torch::Tensor> peer_home_weights = c10::nullopt,
+        c10::optional<std::vector<torch::Tensor>> weight_grad_out = c10::nullopt, bool fp32_weight_grad = true,
+        c10::optional<double> shared_activation_clamp = c10::nullopt, int64_t expert_backward_mask = 7);
 
 private:
     struct WeightLayout {
@@ -388,10 +393,12 @@ private:
     int ranks_per_node_;
     uint32_t udma_stages_;
     uint32_t udma_qps_;
+    uint32_t training_switches_;
 
     std::unique_ptr<PlannerStatusReadback> planner_readback_;
 };
 
 int64_t buffer_size(int64_t max_tokens, int64_t hidden, int64_t intermediate, int64_t topk, int64_t world,
-                    int64_t local_experts, int64_t max_recv, bool need_grad);
+                    int64_t local_experts, int64_t max_recv, bool need_grad, int64_t ranks_per_node = 0,
+                    bool source_replay = false, bool expert_backward_pipeline = false, bool x_relay = false);
 }  // namespace deepep::megamoe::bf16

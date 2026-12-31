@@ -31,6 +31,18 @@ MEGA_MOE_WAVE_HOST_DEVICE constexpr uint32_t DispatchUbBase(uint32_t hidden)
     return 4U * ((hidden + 31U) / 32U * 32U);
 }
 
+// Indexed GETs use the weight area before the first weight copy.
+struct DispatchScratch {
+    uint32_t base, slotElements, weightBase, wqeBase;
+    MEGA_MOE_WAVE_HOST_DEVICE constexpr DispatchScratch(uint32_t hidden, uint32_t indexCount)
+        : base(DispatchUbBase(hidden)),
+          slotElements(kDispatchRowsPerSlot * ((hidden + 31U) / 32U * 32U)),
+          weightBase(base + 4U * slotElements),
+          wqeBase(weightBase + indexCount * sizeof(int32_t))
+    {
+    }
+};
+
 MEGA_MOE_WAVE_HOST_DEVICE constexpr uint32_t GroupsPerWave(uint32_t cores, uint32_t f, uint32_t h)
 {
     const uint64_t gmm1Tiles = (static_cast<uint64_t>(f) + kPairedColumns - 1U) / kPairedColumns;

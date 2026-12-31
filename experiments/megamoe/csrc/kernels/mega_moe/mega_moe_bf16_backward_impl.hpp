@@ -55,20 +55,22 @@ __mix__(1, 2) __global__ __aicore__
     const bool deferredSharedGrads = overlapNoReplayDuringShared && useGmDataGrad;
     const bool decoupledBeforeProcess = overlapNoReplayDuringShared && !useGmDataGrad;
     const bool deferReplayW2ToStepper =
-        publishDyDuringShared && hasInKernelRestore && useGmDataGrad && !isSaveNone &&
-        tilingData.expertPerRank <= 64U;
+        publishDyDuringShared && hasInKernelRestore && useGmDataGrad && !isSaveNone && tilingData.expertPerRank <= 64U;
     const bool w2PreRestored = hasShared && hasInKernelRestore && !deferredSharedGrads && !deferReplayW2ToStepper;
     const bool w1PreRestored = hasShared && hasInKernelRestore && isSaveNone;
     if (deferredSharedGrads) {
         MegaMoeSharedBF16::BackwardPipelinedEntry(tilingData.shared, op.SharedSyncAddr(), &timer);
     } else if (decoupledBeforeProcess) {
-        MegaMoeSharedBF16::BackwardDecoupled(
-            tilingData.shared, op.SharedSyncAddr(), &timer,
-            [&]() __aicore__ { op.RunAiv0CommDuringShared(hasInKernelRestore, isSaveNone); });
+        MegaMoeSharedBF16::BackwardDecoupled(tilingData.shared, op.SharedSyncAddr(), &timer, [&]() __aicore__ {
+            op.RunAiv0CommDuringShared(hasInKernelRestore, isSaveNone);
+        });
         op.AdvanceAiv1SyncCounter(2);
     } else if (hasShared) {
-        MegaMoeSharedBF16::Backward(tilingData.shared, &timer,
-            [&]() __aicore__ { if (publishDyDuringShared) op.PublishReplay(); },
+        MegaMoeSharedBF16::Backward(
+            tilingData.shared, &timer,
+            [&]() __aicore__ {
+                if (publishDyDuringShared) op.PublishReplay();
+            },
             [&]() __aicore__ {
                 if (publishDyDuringShared) {
                     op.FetchReplayAndPublishDy();
@@ -78,16 +80,16 @@ __mix__(1, 2) __global__ __aicore__
                     }
                 }
             },
-            publishDyDuringShared && tilingData.savedGateUpMode == MegaMoeBF16Impl::kSaveBf16
-                ? op.SharedSyncAddr() : nullptr);
+            publishDyDuringShared && tilingData.savedGateUpMode == MegaMoeBF16Impl::kSaveBf16 ? op.SharedSyncAddr()
+                                                                                              : nullptr);
     } else if (tilingData.replaySourceX) {
         if constexpr (g_coreType == AscendC::AIV) {
             op.PublishReplay();
-            if (!op.Hy4Pipe()) op.FetchReplay();
+            if (!op.UseSourceReplay()) op.FetchReplay();
         }
-        if (!op.Hy4Pipe()) MegaMoeSharedBF16::Fence();
+        if (!op.UseSourceReplay()) MegaMoeSharedBF16::Fence();
     }
-    op.Process(op.Hy4Pipe() || publishDyDuringShared || decoupledBeforeProcess, decoupledBeforeProcess,
+    op.Process(op.UseSourceReplay() || publishDyDuringShared || decoupledBeforeProcess, decoupledBeforeProcess,
                w2PreRestored, w1PreRestored, deferredSharedGrads);
     if (timer.Enabled()) AscendC::PipeBarrier<PIPE_ALL>();
     timer.End(MegaMoeTrainTimer::KERNEL_TIMING);
@@ -95,9 +97,10 @@ __mix__(1, 2) __global__ __aicore__
 #endif
 }
 
-extern "C" void mega_moe_bf16_backward_bf16_do(
-    uint32_t block_dim, void* stream, uint8_t* context, uint8_t* grad_y, uint8_t* topk_weights, uint8_t* weight1,
-    uint8_t* weight2, uint8_t* grad_x, uint8_t* grad_topk_weights, uint8_t* grad_weight1, uint8_t* grad_weight2,
-    uint8_t* training_saved_state, uint8_t* dispatch_output, uint8_t* backward_workspace,
-    const MegaMoeBf16TilingData* tiling, uint8_t* timer, uint8_t* physical_map, uint64_t balance_offset,
-    uint32_t home_experts);
+extern "C" void mega_moe_bf16_backward_bf16_do(uint32_t block_dim, void* stream, uint8_t* context, uint8_t* grad_y,
+                                               uint8_t* topk_weights, uint8_t* weight1, uint8_t* weight2,
+                                               uint8_t* grad_x, uint8_t* grad_topk_weights, uint8_t* grad_weight1,
+                                               uint8_t* grad_weight2, uint8_t* training_saved_state,
+                                               uint8_t* dispatch_output, uint8_t* backward_workspace,
+                                               const MegaMoeBf16TilingData* tiling, uint8_t* timer,
+                                               uint8_t* physical_map, uint64_t balance_offset, uint32_t home_experts);

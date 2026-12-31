@@ -39,6 +39,47 @@ class _PreparedProtocol(NamedTuple):
     mean_bs: int
 
 
+_EXPERT_STAGE_BITS = {
+    "swiglu": 1,
+    "dw": 2,
+    "dx": 4,
+    "joint_publish": 8,
+    "early_dw2": 16,
+    "early_replica_dw1": 32,
+    "priority_dw1": 64,
+}
+
+
+class _TrainingOptions(NamedTuple):
+    """Resolved once, before allocating the BF16 symmetric window."""
+
+    source_replay: bool = False
+    expert_backward_pipeline: bool = False
+    x_relay: bool = False
+    compact_replica_weights: bool = False
+    expert_backward_stages: tuple[str, ...] | None = None
+
+    @property
+    def preload_replicas(self):
+        return self.source_replay or self.compact_replica_weights
+
+    @property
+    def expert_backward_mask(self):
+        if self.expert_backward_stages is None:
+            return 7
+        return sum(_EXPERT_STAGE_BITS[name] for name in self.expert_backward_stages)
+
+    def native_kwargs(self):
+        # Preloading and the stage subset are call-local, not BF16Plan arguments.
+        if not (self.source_replay or self.expert_backward_pipeline or self.x_relay):
+            return {}
+        return dict(
+            source_replay=self.source_replay,
+            expert_backward_pipeline=self.expert_backward_pipeline,
+            x_relay=self.x_relay,
+        )
+
+
 @lru_cache(maxsize=1)
 def _extension():
     core = require_native("MegaMoE")
@@ -280,10 +321,12 @@ def _check_save_options(need_grad, debug_collectives, save_dispatched_x, gmm1_sa
         raise ValueError("gmm1_save_type must be bf16, none or mxfp8")
 
 
-def _bf16_buffer_size(ext, max_tokens, hidden, intermediate, topk, size, home, max_recv_tokens, need_grad):
+def _bf16_buffer_size(ext, max_tokens, hidden, intermediate, topk, size, home, max_recv_tokens, need_grad, **options):
     if not getattr(ext, "bf16_enabled", False):
         raise RuntimeError("Install a wheel built with DEEPEP_BUILD_MEGAMOE=ON")
-    return int(ext.bf16_buffer_size(max_tokens, hidden, intermediate, topk, size, home, max_recv_tokens, need_grad))
+    return int(
+        ext.bf16_buffer_size(max_tokens, hidden, intermediate, topk, size, home, max_recv_tokens, need_grad, **options)
+    )
 
 
 class SymmBuffer:
@@ -394,6 +437,7 @@ class SymmBuffer:
         _external_buffers=(),
         udma_stages: int | None = None,
         _reserve_replica_weight_qps: bool = False,
+        _training_options: _TrainingOptions = _TrainingOptions(),
         symmetric_weight_layers: int = 0,
         _symmetric_weight_layer_bytes: int = 0,
         base: SymmBuffer | None = None,
@@ -680,6 +724,7 @@ class SymmBuffer:
             udma_stages,
             udma_qps,
             urma_clos,
+            _training_options,
         )
         if self._ll_view:
             config += ("mixed_ll",)
@@ -713,6 +758,9 @@ class SymmBuffer:
                 num_experts // size,
                 max_recv_tokens,
                 route_weight_before_gmm2,
+                # Only the cross-node relay window depends on the node width.
+                **({"ranks_per_node": ranks_per_node} if _training_options.x_relay else {}),
+                **_training_options.native_kwargs(),
             )
         else:
             if not getattr(ext, "quantized_enabled", True):
@@ -869,6 +917,7 @@ class SymmBuffer:
         self.hidden, self.intermediate_hidden = hidden, intermediate_hidden
         self.num_shared_experts, self.mma_type = num_shared_experts, mma_type
         self.ranks_per_node = ranks_per_node
+        self._training_options = _training_options
         self._udma_stages = udma_stages
         self._udma_qps = udma_qps
         self._udma_sparse_lanes = udma_sparse_lanes
@@ -2364,6 +2413,7 @@ def mega_moe(
     weight_grad_out=None,
     shared_x=None,
     shared_out=None,
+    shared_activation_clamp=None,
 ):
     """Explicit-input convenience API; prefer fp8_fp4_mega_moe for DeepGEMM-style use.
 
@@ -2375,7 +2425,10 @@ def mega_moe(
     """
     if activation not in ("swiglu", "swiglu_soft_clamp"):
         raise NotImplementedError("Only SwiGLU and swiglu_soft_clamp are supported")
-    if getattr(sym_buffer, "mma_type", None) == "bf16xbf16":
+    bf16 = getattr(sym_buffer, "mma_type", None) == "bf16xbf16"
+    if shared_activation_clamp is not None and not (bf16 and getattr(sym_buffer, "flexbal", False)):
+        raise ValueError("shared_activation_clamp requires BF16 FlexBal")
+    if bf16:
         import torch
 
         if timer is not None:
@@ -2395,6 +2448,7 @@ def mega_moe(
                 shared_l1_weights=shared_l1_weights,
                 shared_l2_weights=shared_l2_weights,
                 activation_clamp=activation_clamp,
+                shared_activation_clamp=shared_activation_clamp,
                 out=out,
                 weight_grad_dtype=weight_grad_dtype,
                 weight_grad_out=weight_grad_out,
@@ -2858,7 +2912,9 @@ def _run(
                         b._agreed_ll = True
                         panels = ((w1, w2, s1, s2), shared)
                     else:
-                        panels = b._ll_streams(compatible, (w1, w2, s1, s2), shared, native_a4, capturing, legacy=legacy)
+                        panels = b._ll_streams(
+                            compatible, (w1, w2, s1, s2), shared, native_a4, capturing, legacy=legacy
+                        )
                         if panels is None:
                             # A fallback must not inherit LL channel or graph state.
                             ll = False
@@ -2931,7 +2987,9 @@ def _run(
                     ):
                         (w1, s1), (w2, s2), routed_table = routed_owner.select_for_call("fused" if fused else "planar")
                         tiled = False
-                    use_optimized = optimized and (native_a4 or tiled or prepacked_ll or w1.dtype == torch.float8_e4m3fn)
+                    use_optimized = optimized and (
+                        native_a4 or tiled or prepacked_ll or w1.dtype == torch.float8_e4m3fn
+                    )
                     call_shared = (None, None, None, None) if force_s0_mte else shared
                     if ll and (
                         not use_optimized
@@ -3220,6 +3278,7 @@ def bf16_mega_moe(
     backward_weights_provider=None,
     weight_version=None,
     weight_layout="canonical",
+    shared_activation_clamp=None,
 ):
     """Write BF16 y in place; dispatches both Native (flexbal=False) and FlexBal (flexbal=True) BF16."""
     if getattr(sym_buffer, "flexbal", False):
@@ -3234,6 +3293,7 @@ def bf16_mega_moe(
             sym_buffer,
             plan=plan,
             activation_clamp=activation_clamp,
+            shared_activation_clamp=shared_activation_clamp,
             shared_l1_weights=shared_l1_weights,
             shared_l2_weights=shared_l2_weights,
             peer_home_weights=peer_home_weights,
@@ -3250,6 +3310,8 @@ def bf16_mega_moe(
         if shared_x is not None or shared_out is not None:
             return result
         return None
+    if shared_activation_clamp is not None:
+        raise ValueError("shared_activation_clamp requires BF16 FlexBal")
     from ._bf16 import run
 
     result = run(

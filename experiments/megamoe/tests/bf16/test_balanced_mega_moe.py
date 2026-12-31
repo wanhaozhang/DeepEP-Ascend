@@ -16,7 +16,7 @@ import statistics
 import time
 
 
-def arguments():
+def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seq", type=int, default=257)
     parser.add_argument("--hidden", type=int, default=256)
@@ -27,12 +27,27 @@ def arguments():
     parser.add_argument("--proportional", action="store_true", help="Exercise source-proportional rank planning")
     parser.add_argument("--gradient-return", choices=("tile", "staged"), default="tile")
     parser.add_argument("--fuse-shared-and-redispatch", action="store_true")
+    parser.add_argument("--compact-replica-weights", action="store_true")
+    parser.add_argument(
+        "--expert-backward-stages",
+        nargs="+",
+        choices=(
+            "swiglu",
+            "dw",
+            "dx",
+            "joint_publish",
+            "early_dw2",
+            "early_replica_dw1",
+            "priority_dw1",
+        ),
+    )
     parser.add_argument("--rank-planner", action="store_true", help="Run online MoonEP rank planning")
     parser.add_argument("--home", type=int, default=2)
     parser.add_argument("--replica-slots", type=int, default=2)
     parser.add_argument("--topk", type=int, default=2)
     parser.add_argument("--save", choices=("bf16", "mxfp8", "none"), default="bf16")
     parser.add_argument("--probability-dtype", choices=("bf16", "fp32"), default="fp32")
+    parser.add_argument("--weight-grad-dtype", choices=("bf16", "fp32"), default="fp32")
     parser.add_argument("--expect-schedule", type=int, choices=(0,), default=0)
     parser.add_argument("--tile-rows", type=int, default=256)
     parser.add_argument("--min-transfer-rows", type=int, default=256)
@@ -47,9 +62,34 @@ def arguments():
     parser.add_argument("--ranks-per-node", type=int, default=0)
     parser.add_argument("--routes-npy", help="Frozen [world, seq, topk] integer routes for proportional replay")
     parser.add_argument("--capacity", type=int, help="Receive capacity for both ordinary and balanced buffers")
-    args = parser.parse_args()
-    if args.routes_npy and not (args.proportional and args.fuse_shared_and_redispatch and args.capacity):
-        parser.error("frozen replay requires proportional fused execution and explicit capacity")
+    from replay_checks import add_training_options, require_training_config, training_options
+
+    add_training_options(parser)
+    args = parser.parse_args(argv)
+    args.training = {k: v for k, v in training_options(args).items() if v}
+    if args.compact_replica_weights:
+        if not args.fuse_shared_and_redispatch:
+            parser.error("--compact-replica-weights requires --fuse-shared-and-redispatch")
+        args.training["compact_replica_weights"] = True
+    stages = args.expert_backward_stages
+    if stages:
+        if not args.expert_backward_pipeline or len(set(stages)) != len(stages):
+            parser.error("stage selection requires --expert-backward-pipeline and distinct stages")
+        if "dx" not in stages and set(stages) - {"swiglu", "dw"}:
+            parser.error("expert overlap stages require dx")
+        args.training["expert_backward_stages"] = tuple(stages)
+    if args.training:
+        if not args.proportional or args.gradient_return != "tile":
+            parser.error("training options require --proportional and tile gradients")
+        if args.fuse_shared_and_redispatch and (args.source_replay or args.x_relay):
+            parser.error("shared redispatch cannot use --source-replay or --x-relay")
+        if args.expect_schedule != 0:
+            parser.error("training options require --expect-schedule 0")
+        require_training_config(parser, args, args.save, int(os.environ.get("WORLD_SIZE", 1)), args.ranks_per_node)
+    if args.routes_npy and not (
+        args.proportional and (args.fuse_shared_and_redispatch or args.training) and args.capacity
+    ):
+        parser.error("frozen routes require proportional shared fusion or training options, and explicit capacity")
     if args.capacity is not None and (not args.routes_npy or args.capacity < args.seq * args.topk):
         parser.error("capacity applies to frozen replay and must cover average rows")
     args.rank_planner |= args.proportional
@@ -131,13 +171,16 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
         max_recv_tokens=args.capacity or group.size() * args.seq * args.topk,
         timeout=args.timeout,
         ranks_per_node=args.ranks_per_node,
-        save_dispatched_x=not args.online_moonep_plus,
+        # The reference retains its dispatch; the replay arm replaces it with a source snapshot.
+        save_dispatched_x=bool(args.training) or not args.online_moonep_plus,
+        udma_stages=31 if args.training else None,
     )
     fused = balanced and args.fuse_shared_and_redispatch
     if balanced:
         buffer = BalancedBF16Buffer(
             group,
             **common,
+            **args.training,
             replica_slots=args.replica_slots,
             tile_rows=args.tile_rows,
             gradient_return=args.gradient_return,
@@ -161,6 +204,8 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
             for shape in ((1, 2 * args.ffn, args.hidden), (1, args.hidden, args.ffn))
         )
 
+    dw_dtype = torch.bfloat16 if args.weight_grad_dtype == "bf16" else torch.float32
+
     def invoke(y, w1, w2, plan):
         if fused:
             balanced_bf16_mega_moe(
@@ -170,13 +215,16 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
                 buffer,
                 plan=plan,
                 activation_clamp=args.clamp,
+                weight_grad_dtype=dw_dtype,
                 shared_l1_weights=shared[0],
                 shared_l2_weights=shared[1],
             )
         elif balanced:
-            balanced_bf16_mega_moe(y, w1, w2, buffer, plan=plan, activation_clamp=args.clamp)
+            balanced_bf16_mega_moe(
+                y, w1, w2, buffer, plan=plan, activation_clamp=args.clamp, weight_grad_dtype=dw_dtype
+            )
         else:
-            bf16_mega_moe(y, w1, w2, buffer, activation_clamp=args.clamp)
+            bf16_mega_moe(y, w1, w2, buffer, activation_clamp=args.clamp, weight_grad_dtype=dw_dtype)
             if shared:
                 from torch.nn import functional as F
 
@@ -184,6 +232,25 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
                 if args.clamp > 0:
                     gate, up = gate.clamp_max(args.clamp), up.clamp(-args.clamp, args.clamp)
                 y = y + F.linear((F.silu(gate) * up).bfloat16(), shared[1][0])
+        if balanced and args.training:
+            from replay_checks import check_training
+
+            check_training(y, buffer)
+            ctx = y.grad_fn
+            if ctx.call.training.expert_backward_stages != args.training.get("expert_backward_stages"):
+                raise AssertionError("backward stages mismatch")
+            if ctx.call.fp32_weight_grad != (dw_dtype == torch.float32):
+                raise AssertionError("weight gradient dtype mismatch")
+            if fused:
+                if buffer.in_kernel_backward_restore or not buffer.redispatch_x or ctx.call.online_plan is not None:
+                    raise AssertionError("shared pipeline did not use admitted placement and pre-backward restore")
+                if (
+                    not ctx.call.direct_home
+                    or ctx.call.training.compact_replica_weights != args.compact_replica_weights
+                ):
+                    raise AssertionError("shared replica layout mismatch")
+                if args.compact_replica_weights and ctx.call.execution is not None:
+                    raise AssertionError("shared preloaded weights retained in backward context")
         return y
 
     try:
@@ -200,7 +267,7 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
                 x, p = [data[name].to(device).requires_grad_(True) for name in ("x", "p")]
                 buffer.x, buffer.topk_idx, buffer.topk_weights = x, data["ids"].to(device), p
                 y, dy = torch.empty_like(x, requires_grad=False), data["dy"].to(device)
-                if args.online_moonep_plus and not fused:
+                if not common["save_dispatched_x"] and not fused:
                     from openpangu_ep8 import redispatch
 
                     slots = args.home + (args.replica_slots if balanced else 0)
@@ -236,6 +303,8 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
                         replicas=int((plan.copies >= 0).sum()),
                         digest=plan.digest,
                     )
+                    if args.training:
+                        loads[kind]["verified_options"] = args.training
                     if kind == "empty-owner" and plan.execution_counts[0, 0] != 0:
                         raise AssertionError("forced empty-owner case did not empty the owner's execution slot")
             # Keep three forward maps and weight allocations alive until reverse-order backward.
@@ -257,7 +326,7 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
             x, p = [data[name].to(device).requires_grad_(True) for name in ("x", "p")]
             buffer.x, buffer.topk_idx, buffer.topk_weights = x, data["ids"].to(device), p
             dy = data["dy"].to(device)
-            if args.routes_npy and not balanced:
+            if args.routes_npy and not balanced and not common["save_dispatched_x"]:
                 # Bind the replay callback to the tensors used for timing.
                 buffer.dispatch_rebuilder = lambda: redispatch(
                     x, p, buffer.topk_idx, args.home, common["max_recv_tokens"], hccl
@@ -346,8 +415,9 @@ def main():
             raise ValueError(
                 f"online correctness requires EP in {allowed}, replica slots == home and timing requires frozen routes"
             )
-        dist.init_process_group("hccl", timeout=timedelta(seconds=args.timeout))
-        hccl = dist.group.WORLD
+        if not args.training:
+            dist.init_process_group("hccl", timeout=timedelta(seconds=args.timeout))
+            hccl = dist.group.WORLD
     try:
         if group.size() not in _SUPPORTED_EP_SIZES:
             raise ValueError("Run with EP2/4/8/16/32/64/128")

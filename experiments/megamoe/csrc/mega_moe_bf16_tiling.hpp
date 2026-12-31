@@ -21,13 +21,36 @@ constexpr uint32_t BACKWARD_DP_PARTIAL_TILE_N = 256U;
 // up = clamp(up, -L, L). FLT_MAX disables the clamp.
 static constexpr float kMegaMoeSwigluLimitDisabled = 3.402823466e+38F;
 
-// Runtime-only BF16 Phase 2 switches. Every bit defaults to OFF and is read
-// from the host environment (DEEPEP_MEGAMOE_BF16_*=1) when a call is planned,
-// so all variants share a single compiled wheel.
+// Per-plan training options share the existing runtime mask. The skew cut
+// remains a per-call override and must not replace the plan's layout bits.
 enum MegaMoeBf16Switch : uint32_t {
     kMegaMoeBf16SkewPeerCut = 1U << 0,
     kMegaMoeBf16ClearBwdControl = 1U << 1,
+    kMegaMoeBf16SourceReplay = 1U << 2,
+    kMegaMoeBf16ExpertBackwardPipeline = 1U << 3,
+    kMegaMoeBf16XRelay = 1U << 4,
+    // Per-call switches. The plan and its scratch layout are independent of the selected stages.
+    kMegaMoeBf16BalanceSwiglu = 1U << 5,
+    kMegaMoeBf16BalanceDw = 1U << 6,
+    kMegaMoeBf16ExpertDx = 1U << 7,
+    kMegaMoeBf16JointPublish = 1U << 8,
+    kMegaMoeBf16EarlyDw2 = 1U << 9,
+    kMegaMoeBf16EarlyReplicaDw1 = 1U << 10,
+    kMegaMoeBf16PriorityDw1 = 1U << 11,
 };
+
+constexpr uint32_t kExpertBackwardStageMask = 127U;
+
+constexpr bool ValidExpertBackwardMask(int64_t mask)
+{
+    return mask > 0 && mask <= kExpertBackwardStageMask && (mask <= 7 || (mask & 4U) != 0U);
+}
+
+constexpr uint32_t ExpertBackwardStages(uint32_t mask)
+{
+    // The public stage bits form a contiguous range directly above the five plan switches.
+    return (mask & kExpertBackwardStageMask) << 5U;
+}
 
 struct MegaMoeBf16TilingData {
     uint32_t expertPerRank;
@@ -71,12 +94,14 @@ struct MegaMoeBf16TilingData {
     uint64_t homeWeights[2]{};
     uint64_t peerHomeWeights{0};
     uint64_t replaySourceX{0};
-    uint64_t plannerStatus{0};  // Forward admission, one completion word per EP rank.
-    uint32_t bf16Switches{0};   // Runtime MegaMoeBf16Switch mask; 0 keeps the baseline.
-    uint32_t fp32WeightGrad{0}; // 1=FP32 routed dW & packed FP32 replica partials, 0=BF16.
-    uint64_t ownerDwScratch{0}; // Optional local GM scratch for 56-QP Owner dW UDMA GET.
+    uint64_t plannerStatus{0};   // Forward admission, one completion word per EP rank.
+    uint32_t bf16Switches{0};    // Runtime MegaMoeBf16Switch mask; 0 keeps the baseline.
+    uint32_t fp32WeightGrad{0};  // 1=FP32 routed dW & packed FP32 replica partials, 0=BF16.
+    uint64_t ownerDwScratch{0};  // Optional local GM scratch for 56-QP Owner dW UDMA GET.
     MegaMoeImpl::SharedBF16Args shared{};
-    // Nonzero only for the compact schedule-0 HY4 training graph.
-    uint64_t hy4RelayBase{0};
+    // Nonzero only when a remote node needs an X proxy.
+    uint64_t xRelayBase{0};
+    // Call-local dHp/Hp plane for source replay. Not part of the saved activation.
+    uint64_t replayHp{0};
 };
 #endif

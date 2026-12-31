@@ -149,6 +149,12 @@ def test_bf16_preflight_compact_routes(buffer, monkeypatch, dtype):
 
 def test_public_signature_and_export():
     assert inspect.signature(api.SymmBuffer).parameters["save_dispatched_x"].default is False
+    for factory in (api.SymmBuffer, api.SymmBuffer.__init__):
+        params = inspect.signature(factory).parameters
+        assert "_training_options" not in params
+        for name, default in api._TrainingOptions._field_defaults.items():
+            assert params[name].kind == inspect.Parameter.KEYWORD_ONLY
+            assert params[name].default is default
     assert list(inspect.signature(api.bf16_mega_moe).parameters) == [
         "y",
         "l1_weights",
@@ -169,7 +175,9 @@ def test_public_signature_and_export():
         "backward_weights_provider",
         "weight_version",
         "weight_layout",
+        "shared_activation_clamp",
     ]
+    assert inspect.signature(api.bf16_mega_moe).parameters["weight_layout"].default == "canonical"
     package = importlib.import_module("deep_ep_experimental.megamoe")
     assert package.bf16_mega_moe is api.bf16_mega_moe
 
@@ -417,8 +425,9 @@ def test_invalid_options_rejected(buffer, kwargs, error):
 def test_capture_state_belongs_to_its_graph(buffer, monkeypatch):
     b, calls, _ = buffer
     x, p, w1, w2 = inputs(b)
-    package = importlib.import_module("deep_ep_experimental.megamoe")
-    monkeypatch.setattr(package, "_C", SimpleNamespace(timer_enabled=True), raising=False)
+    extension = api._extension()
+    extension.timer_enabled = True
+    monkeypatch.setattr(api, "_extension", lambda: extension)
     from deep_ep_experimental.megamoe.timer.bf16.capture import TimerCapture
 
     with TimerCapture(b) as capture:

@@ -24,13 +24,18 @@ from ascend_deepep._store import StoreGroup
 def _publish_training_signatures():
     # Framework adapters use inspect.signature to decide which optional
     # arguments to send. The factory accepts both the BF16 and W8A8 options.
-    from inspect import signature
+    from inspect import Parameter, signature
     from . import _w8a8_api
+    from .api import _TrainingOptions
 
     w8a8 = signature(_w8a8_api.W8A8Buffer.__init__)
     params = dict(w8a8.parameters)
     for name, param in signature(SymmBuffer.__init__).parameters.items():
-        params.setdefault(name, param)
+        if not name.startswith("_"):
+            params.setdefault(name, param)
+    # Keep the NumPy-backed planner lazy while publishing BF16 FlexBal keywords.
+    for name, param in signature(_TrainingOptions).parameters.items():
+        params[name] = param.replace(kind=Parameter.KEYWORD_ONLY)
     # Adapters may inspect either the factory or its unbound initializer.
     # In both cases keep the first parameter so inspect can bind it once.
     combined = w8a8.replace(parameters=params.values())

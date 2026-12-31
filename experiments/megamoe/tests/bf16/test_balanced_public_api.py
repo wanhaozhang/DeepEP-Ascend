@@ -49,7 +49,23 @@ def owner(monkeypatch):
         def prepare(self, *args):
             self.mode = args[-2]
 
-        def forward(self, out, x, ids, p, w1, w2, cap, limit, mode, timer, save_x, descriptor, shared=()):
+        def forward(
+            self,
+            out,
+            x,
+            ids,
+            p,
+            w1,
+            w2,
+            cap,
+            limit,
+            mode,
+            timer,
+            save_x,
+            descriptor,
+            shared=(),
+            shared_activation_clamp=None,
+        ):
             assert mode == self.mode
             mapping = descriptor.mapping if descriptor is not None else torch.tensor([[0, 1, -1], [2, 3, -1]])
             for slot, expert in enumerate(mapping[0]):
@@ -60,7 +76,11 @@ def owner(monkeypatch):
             snapshots[index] = (w1.clone(), w2.clone(), mapping.clone())
             events.append(("forward", index, mode, p.dtype))
             if shared:
-                assert shared[0] is x
+                if len(shared) == 5:
+                    events.append(("shared forward", limit, shared_activation_clamp))
+                    shared[4].copy_(shared[0])
+                else:
+                    assert shared[0] is x
                 shared[3].fill_(x[0, 0])
             out.copy_(x)
             return SimpleNamespace(
@@ -87,6 +107,7 @@ def owner(monkeypatch):
             shared=(),
             source_replay=False,
             weight_grad_out=None,
+            shared_activation_clamp=None,
             recompute_shared=False,
             fp32_weight_grad=True,
         ):
@@ -95,7 +116,13 @@ def owner(monkeypatch):
                     assert shared[3].shape == (2, dy.shape[0], 64)
                     shared[3].fill_(shared[0][0, 0])
                     events.append(("recompute", int(shared[3][0, 0, 0])))
-                if source_replay:
+                if len(shared) == 8:
+                    events.append(("shared backward", limit, shared_activation_clamp))
+                    if source_replay:
+                        assert dispatch.shape == dy.shape and dispatch.shape != shared[0].shape
+                        assert torch.all(shared[3] == dispatch[0, 0])
+                    shared[7].copy_(shared[6])
+                elif source_replay:
                     assert dispatch is shared[0]
                     assert torch.all(shared[3] == dispatch[0, 0])
                     events.append(("replay", float(dispatch[0, 0])))
@@ -155,7 +182,11 @@ def owner(monkeypatch):
         def close(self):
             events.append("balance close")
 
-    monkeypatch.setattr(api, "_extension", lambda: SimpleNamespace(BF16Plan=Native, bf16_forward_schedule=0))
+    monkeypatch.setattr(
+        api,
+        "_extension",
+        lambda: SimpleNamespace(BF16Plan=Native, bf16_forward_schedule=0, bf16_training_options_protocol=1),
+    )
     monkeypatch.setattr(bf16, "require_native", lambda _: SimpleNamespace(megamoe_workspace_address=lambda _: 4096))
     b = api.SymmBuffer.__new__(api.SymmBuffer)
     b._device, b._lock = torch.device("cpu"), threading.Lock()
@@ -771,6 +802,93 @@ def test_registered_home_admission_without_shared_experts(owner, asynchronous):
     assert plan.is_identity is not asynchronous
 
 
+@pytest.mark.parametrize("replay", [False, True])
+def test_preloaded_weights_require_canonical_layout(owner, replay):
+    b, _, _, plans = owner
+    b.planner, b.gradient_return, b.gmm1_save_type = "moonep_rank_proportional", "tile", "none"
+    b._buffer._training_options = api._TrainingOptions(replay, not replay, False)
+    b._balance.rank_control = lambda signature, failed: torch.tensor(-24 if failed else 0)
+    _, _, w1, w2 = inputs(b)
+    with pytest.raises(ValueError, match="canonical routed weights"):
+        call(b, w1.transpose(1, 2).contiguous(), w2.transpose(1, 2).contiguous(), weight_layout="megatron")
+    assert not plans
+
+
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("shared_limit", [None, 0.0, 6.0])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_distinct_shared_width_and_clamp_in_both_passes(owner, replay, shared_limit, explicit):
+    b, events, _, _ = owner
+    b.fuse_shared_and_redispatch = True
+    b.redispatch_x = replay
+    b.gmm1_save_type = "none"
+    b._buffer.save_dispatched_x = not replay
+    b.gradient_return = "tile"
+    x, _, w1, w2 = inputs(b)
+    sx = torch.full((3, 64), 20, dtype=x.dtype, requires_grad=True)
+    sw1 = torch.ones((1, 128, 64), dtype=x.dtype, requires_grad=True)
+    sw2 = torch.ones((1, 64, 64), dtype=x.dtype, requires_grad=True)
+    kwargs = dict(
+        activation_clamp=10.0,
+        shared_activation_clamp=shared_limit,
+        shared_x=sx,
+        shared_l1_weights=sw1,
+        shared_l2_weights=sw2,
+    )
+    if explicit:
+        out, shared_out = api.mega_moe(x, b.topk_idx, b.topk_weights, w1, w2, b, **kwargs)
+    else:
+        out, shared_out = api.bf16_mega_moe(torch.empty_like(x), w1, w2, b, **kwargs)
+    torch.autograd.backward((out, shared_out), (torch.ones_like(x), torch.full_like(sx, 2)))
+    assert ("shared forward", 10.0, shared_limit) in events
+    assert ("shared backward", 10.0, shared_limit) in events
+    assert torch.equal(x.grad, torch.ones_like(x))
+    assert torch.equal(sx.grad, torch.full_like(sx, 2))
+    assert torch.equal(sw1.grad, torch.full_like(sw1, 31))
+    assert torch.equal(sw2.grad, torch.full_like(sw2, 32))
+
+
+@pytest.mark.parametrize("value", [-1, float("nan"), float("inf"), 1e39])
+def test_invalid_shared_clamp_before_execution(owner, value):
+    b, _, _, _ = owner
+    b.fuse_shared_and_redispatch = True
+    x, _, w1, w2 = inputs(b)
+    with pytest.raises(ValueError, match="shared_activation_clamp"):
+        call(
+            b,
+            w1,
+            w2,
+            shared_l1_weights=x.new_empty(1, 128, 8),
+            shared_l2_weights=x.new_empty(1, 8, 64),
+            shared_activation_clamp=value,
+        )
+
+
+def test_clamp_only_requires_training_protocol(owner, monkeypatch):
+    b, _, _, plans = owner
+    b.fuse_shared_and_redispatch = True
+    x, _, w1, w2 = inputs(b)
+    monkeypatch.setattr(api, "_extension", lambda: SimpleNamespace(bf16_forward_schedule=0))
+    with pytest.raises(ValueError, match="training options protocol"):
+        api.bf16_mega_moe(
+            torch.empty_like(x),
+            w1,
+            w2,
+            b,
+            shared_l1_weights=x.new_empty(1, 128, 8),
+            shared_l2_weights=x.new_empty(1, 8, 64),
+            shared_activation_clamp=0.0,
+        )
+    assert not plans
+
+
+def test_clamp_requires_shared_operands(owner):
+    b, _, _, _ = owner
+    _, _, w1, w2 = inputs(b)
+    with pytest.raises(ValueError, match="shared_activation_clamp"):
+        call(b, w1, w2, shared_activation_clamp=0)
+
+
 @pytest.mark.parametrize(
     ("tokens", "ep", "home", "expected"),
     [
@@ -897,7 +1015,6 @@ def test_existing_ep64_admission(monkeypatch, home, hidden, ffn, save, cap):
     monkeypatch.setattr(balance, "collective_check", check)
     monkeypatch.setattr(api, "_extension", lambda: native)
     monkeypatch.setattr(api, "SymmBuffer", create)
-    monkeypatch.setenv("HY4_P0_RELAY", "x" if home == 8 else "off")
     with pytest.raises(ReachedBuffer):
         balance.BalancedBF16Buffer(
             StoreGroup(None, 0, 64, prefix="test"),

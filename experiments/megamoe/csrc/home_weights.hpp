@@ -1,6 +1,8 @@
 #pragma once
 
 #include "check.hpp"
+#include "kernels/mega_moe/common/mega_moe_bf16_layout.hpp"
+#include "kernels/mega_moe/common/mega_moe_transport.hpp"
 #include "mega_moe_bf16_tiling.hpp"
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
@@ -12,12 +14,14 @@ inline void BindHomeWeights(MegaMoeBf16TilingData& tiling, const std::vector<tor
                             const torch::Tensor& w1, const torch::Tensor& w2, bool compactReplicaWeights = false)
 {
     if (weights.empty()) {
-        tiling.hy4RelayBase = 0;
+        TORCH_CHECK(!(tiling.bf16Switches & kMegaMoeBf16SourceReplay), "source replay requires compact home weights");
         TORCH_CHECK(!compactReplicaWeights, "compact replica weights require home_weights");
         return;
     }
     // Unified interleaved schedule supports both direct home weights and compact replica weights.
     TORCH_CHECK(weights.size() == 2, "direct home weights require two canonical BF16 weights");
+    TORCH_CHECK(!(tiling.bf16Switches & kMegaMoeBf16SourceReplay) || tiling.transW,
+                "source replay requires canonical weights");
     for (const auto& tensor : weights) CheckTensor(tensor, 3, "home weight");
     const auto homes = weights[0].size(0);
     if (compactReplicaWeights) {

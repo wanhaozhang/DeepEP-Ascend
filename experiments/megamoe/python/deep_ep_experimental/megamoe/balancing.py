@@ -15,6 +15,7 @@ from contextlib import nullcontext
 from threading import RLock
 from dataclasses import dataclass
 import math
+import os
 
 from ascend_deepep._native import require_native
 from ascend_deepep._runtime import integer

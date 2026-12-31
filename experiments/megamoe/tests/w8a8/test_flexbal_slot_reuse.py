@@ -157,7 +157,7 @@ def _setup_flexbal_buffer(backend, monkeypatch, *, h=1024, f=256, home=2, layers
     backend.ext.w8a8_backward_buffer_size = Mock(return_value=2 << 20)
     backend.ext.w8a8_default_udma_stages = 31
     backend.ext.training_udma_qps = Mock(return_value=32)
-    backend.ext.w8a8_balance_protocol = 5
+    backend.ext.w8a8_balance_protocol = 1
     backend.ext.bf16_balance_buffer_size = Mock(return_value=2 << 20)
     backend.ext.rank_planner_window_size = Mock(return_value=8192)
     backend.ext._StreamAllocations = lambda: SimpleNamespace(remember=lambda tensors: None)

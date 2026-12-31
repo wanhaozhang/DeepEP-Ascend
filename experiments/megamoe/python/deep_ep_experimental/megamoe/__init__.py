@@ -49,14 +49,11 @@ def _publish_training_signatures():
 
 _publish_training_signatures()
 
-fp8_fp8_mega_moe = fp8_fp4_mega_moe
-
 __all__ = [
     "SymmBuffer",
     "StoreGroup",
     "bf16_mega_moe",
     "fp8_fp4_mega_moe",
-    "fp8_fp8_mega_moe",
     "fp4_fp4_mega_moe",
     "mega_moe",
     "prepare_weights_for_mega_moe",

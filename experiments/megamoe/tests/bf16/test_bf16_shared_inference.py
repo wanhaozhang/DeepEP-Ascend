@@ -45,7 +45,7 @@ def make_buffer(monkeypatch):
         BF16Plan=Plan,
         bf16_enabled=True,
         bf16_buffer_size=lambda *args: 1 << 21,
-        balance_protocol=4,
+        balance_protocol=1,
         bf16_balance_buffer_size=lambda *args: 0,
         rank_window_size=lambda *args: 0,
         BalancePlan=lambda *args: SimpleNamespace(
@@ -139,9 +139,9 @@ def test_shared_forward_operands(make_buffer, path, count, f, legacy, separate_x
     y = torch.empty_like(x)
     with torch.no_grad() if path != "inference" else nullcontext():
         if path == "flex":
-            result = balancing.fast_bf16_mega_moe(x, buf.topk_idx, buf.topk_weights, w1, w2, buf, out=y, **options)
+            result = api.mega_moe(x, buf.topk_idx, buf.topk_weights, w1, w2, buf, out=y, **options)
             if not (separate_x or separate_y):
-                assert result is y
+                assert result[0] is y
         elif path == "inference":
             result = api.mega_moe(x, buf.topk_idx, buf.topk_weights, w1, w2, buf, out=y, **options)
             if not (separate_x or separate_y):

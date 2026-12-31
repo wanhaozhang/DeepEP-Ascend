@@ -48,7 +48,7 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 17:
+    if getattr(extension, "api_protocol", None) != 18:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     if getattr(extension, "jit_enabled", False):
         from pathlib import Path
@@ -2334,25 +2334,28 @@ def mega_moe(
         if weight_grad_dtype not in (None, torch.float32, torch.bfloat16):
             raise ValueError("weight_grad_dtype must be torch.float32 or torch.bfloat16")
         if getattr(sym_buffer, "flexbal", False):
-            from .balancing import fast_bf16_mega_moe
+            from contextlib import nullcontext
+            from .balancing import balanced_bf16_mega_moe
 
-            y = fast_bf16_mega_moe(
-                x,
-                topk_idx,
-                topk_weights,
-                l1_weights,
-                l2_weights,
-                sym_buffer,
-                shared_l1_weights=shared_l1_weights,
-                shared_l2_weights=shared_l2_weights,
-                activation_clamp=activation_clamp,
-                out=out,
-                weight_grad_dtype=weight_grad_dtype,
-                weight_grad_out=weight_grad_out,
-                shared_x=shared_x,
-                shared_out=shared_out,
-            )
-            return y if shared_x is not None or shared_out is not None else (y, sym_buffer.last_counts)
+            y = torch.empty_like(x, requires_grad=False) if out is None else out
+            with getattr(sym_buffer, "_slot_lock", nullcontext()):
+                sym_buffer.x = x
+                sym_buffer.topk_idx = topk_idx
+                sym_buffer.topk_weights = topk_weights
+                result = balanced_bf16_mega_moe(
+                    y,
+                    l1_weights,
+                    l2_weights,
+                    sym_buffer,
+                    activation_clamp=activation_clamp,
+                    shared_l1_weights=shared_l1_weights,
+                    shared_l2_weights=shared_l2_weights,
+                    weight_grad_dtype=weight_grad_dtype,
+                    weight_grad_out=weight_grad_out,
+                    shared_x=shared_x,
+                    shared_out=shared_out,
+                )
+            return result if shared_x is not None or shared_out is not None else (y, sym_buffer.last_counts)
         from ._bf16 import run
 
         y = torch.empty_like(x) if out is None else out
@@ -3166,7 +3169,6 @@ def bf16_mega_moe(
     weight_grad_out=None,
     shared_x=None,
     shared_out=None,
-    plan=None,
     peer_home_weights=None,
     backward_weights_provider=None,
     weight_version=None,
@@ -3183,7 +3185,6 @@ def bf16_mega_moe(
             l1_weights,
             l2_weights,
             sym_buffer,
-            plan=plan,
             activation_clamp=activation_clamp,
             shared_l1_weights=shared_l1_weights,
             shared_l2_weights=shared_l2_weights,

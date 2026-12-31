@@ -134,7 +134,7 @@ def test_no_grad_training_shared(monkeypatch, flex, count, width, legacy, separa
         buf._symmetric_weight_layer_bytes = 1 << 63
 
     with torch.no_grad():
-        result = megamoe.fp8_fp8_mega_moe(
+        result = megamoe.fp8_fp4_mega_moe(
             y,
             w1,
             w2,

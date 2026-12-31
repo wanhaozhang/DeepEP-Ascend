@@ -209,7 +209,7 @@ int main()
     CheckIndependentStripes();
     CheckStripeOwnership();
     for (uint32_t workers : {1U, 28U, 32U, 36U}) {
-        // None/unaligned F, F1536, Pangu F1792 and F2560. The flag layout
+        // None/unaligned F, F1536, F1792 and F2560. The flag layout
         // uses the local worker count and never assumes a group size or rank.
         for (uint32_t stripes : {0U, 6U, 7U, 10U}) {
             Check(workers, false, stripes);

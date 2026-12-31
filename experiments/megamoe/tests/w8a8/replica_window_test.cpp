@@ -238,7 +238,7 @@ int main()
     static_assert(ForwardReplicaShortNode(true, 16, 12, 8, 16, 32, 3584, 1792) == 1);
     static_assert(ForwardReplicaShortNode(true, 8, 3, 8, 8, 16, 3584, 1792) == UINT32_MAX);
     static_assert(ForwardReplicaShortNode(true, 32, 18, 4, home, slots, 3584, 1792) == UINT32_MAX);
-    // P50corr rank 18 has enough home work to prefetch both full projections.
+    // Skewed rank 18 has enough home work to prefetch both full projections.
     WaveEnd r18[23];
     BuildWaves({774, 6241, 1567, 7032, 4087, 2569, 7548, 2312, 638}, r18);
     // Synthetic local/remote transitions across holes. Force W2 of the first

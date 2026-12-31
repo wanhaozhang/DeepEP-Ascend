@@ -6,7 +6,7 @@
 #include "plan.hpp"
 #include "host_utils.hpp"
 #include "balance.hpp"
-#include "kernels/mega_moe/common/moonep_rank_layout.hpp"
+#include "kernels/mega_moe/balance/moonep_rank_layout.hpp"
 #if DEEPEP_MEGAMOE_BUILD_INFERENCE
 #include "plan_urma.hpp"
 #include "jit/mega_moe_jit.hpp"

@@ -7,7 +7,7 @@
 #include "csrc/runtime/megamoe_udma_plan.hpp"
 #include "experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_transport.hpp"
 #include "kernels/mega_moe/common/mega_moe_w8a8_cube_schedule.hpp"
-#include "kernels/mega_moe/common/mega_moe_w8a8_dz_ready.hpp"
+#include "kernels/mega_moe/stage/mega_moe_w8a8_dz_ready.hpp"
 
 #define __aicore__
 #define __gm__

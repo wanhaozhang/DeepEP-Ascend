@@ -36,7 +36,7 @@
 #include "../mc2_common/mc2_kernel_utils.hpp"
 #include "../mc2_common/quantize_functions.hpp"
 #ifdef DEEPEP_MEGAMOE_UDMA
-#include "../../mega_moe_urma/mega_moe_combine.hpp"
+#include "mega_moe_udma_combine.hpp"
 #endif
 
 namespace MegaMoeImpl {

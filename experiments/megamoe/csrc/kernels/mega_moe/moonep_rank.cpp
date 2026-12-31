@@ -6,8 +6,8 @@
 #include "version/asc_devkit_version.h"
 #endif
 #include "basic_api/kernel_basic_intf.h"
-#include "common/moonep_rank_layout.hpp"
-#include "kernels/mega_moe/common/moonep_small_replicas.hpp"
+#include "balance/moonep_rank_layout.hpp"
+#include "kernels/mega_moe/balance/moonep_small_replicas.hpp"
 #if defined(__NPU_DEVICE__)
 #include "mc2_common/mc2_moe_context.hpp"
 #include "catlass/arch/arch.hpp"
@@ -16,9 +16,9 @@
 #include "simt_api/common_functions.h"
 #include "simt_api/device_atomic_functions.h"
 #include "simt_api/device_sync_functions.h"
-#include "common/moonep_rank_barrier.hpp"
+#include "balance/moonep_rank_barrier.hpp"
 #define MOONEP_PREFIX_INLINE __aicore__ inline
-#include "common/moonep_rank_prefix.hpp"
+#include "balance/moonep_rank_prefix.hpp"
 #undef MOONEP_PREFIX_INLINE
 using namespace AscendC;
 namespace {

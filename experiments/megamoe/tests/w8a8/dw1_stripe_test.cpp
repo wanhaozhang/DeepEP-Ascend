@@ -5,7 +5,7 @@
 #include <cstdint>
 
 #include "kernels/mega_moe/common/mega_moe_w8a8_cube_schedule.hpp"
-#include "kernels/mega_moe/common/mega_moe_w8a8_dw1_ready.hpp"
+#include "kernels/mega_moe/stage/mega_moe_w8a8_dw1_ready.hpp"
 
 namespace {
 using namespace MegaMoeTrainW8A8;

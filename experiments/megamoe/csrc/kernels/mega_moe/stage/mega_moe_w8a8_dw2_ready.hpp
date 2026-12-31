@@ -1,7 +1,7 @@
 // Copyright (c) 2026, FlexBal contributors
 #pragma once
 
-#include "mega_moe_w8a8_backward_params.hpp"
+#include "../common/mega_moe_w8a8_backward_params.hpp"
 #include "mega_moe_w8a8_dz_ready.hpp"
 
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)

@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <iostream>
 
-#include "kernels/mega_moe/common/mega_moe_w8a8_dw2_ready.hpp"
+#include "kernels/mega_moe/stage/mega_moe_w8a8_dw2_ready.hpp"
 
 namespace {
 using namespace MegaMoeTrainW8A8;

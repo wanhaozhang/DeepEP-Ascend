@@ -1,5 +1,5 @@
 #pragma once
-#include "mega_moe_balance_layout.hpp"
+#include "../common/mega_moe_balance_layout.hpp"
 namespace MegaMoeBalance {
 // Per-rank histogram and its own arrival/counter lines. The pure-vector planner
 // must not advance the epochs of the mixed-core weight/gradient kernels.

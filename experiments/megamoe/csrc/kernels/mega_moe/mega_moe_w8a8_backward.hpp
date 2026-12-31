@@ -11,10 +11,10 @@
 #include "common/mega_moe_w8a8_backward_params.hpp"
 #include "common/mega_moe_flexbal_training.hpp"
 #include "common/mega_moe_w8a8_cube_schedule.hpp"
-#include "common/mega_moe_w8a8_dw1_ready.hpp"
-#include "common/mega_moe_w8a8_dw2_ready.hpp"
-#include "common/mega_moe_w8a8_early_dx.hpp"
-#include "common/mega_moe_w8a8_vector_pipeline.hpp"
+#include "stage/mega_moe_w8a8_dw1_ready.hpp"
+#include "stage/mega_moe_w8a8_dw2_ready.hpp"
+#include "stage/mega_moe_w8a8_early_dx.hpp"
+#include "stage/mega_moe_w8a8_vector_pipeline.hpp"
 #include "common/mega_moe_gradient_tiles.hpp"
 #include "common/w8a8_replica.hpp"
 #include "epilogue/block_epilogue_mx_quant_backward.hpp"
@@ -23,10 +23,10 @@
 #include "stage/mega_moe_staged_wave_backward.hpp"
 #include "stage/mega_moe_unpermute_bf16.hpp"
 #ifdef DEEPEP_MEGAMOE_UDMA
-#include "../mega_moe_urma/mega_moe_dispatch.hpp"
+#include "stage/mega_moe_udma_dispatch.hpp"
 #endif
 #ifdef DEEPEP_MEGAMOE_UDMA
-#include "../mega_moe_urma/mega_moe_combine.hpp"
+#include "stage/mega_moe_udma_combine.hpp"
 #include "common/mega_moe_udma_qp.hpp"
 #endif
 #include "stage/mega_moe_shared_w8a8.hpp"

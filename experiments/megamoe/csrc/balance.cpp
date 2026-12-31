@@ -1,8 +1,8 @@
 // Copyright (c) 2026, FlexBal contributors
 
 #include "balance.hpp"
-#include "kernels/mega_moe/common/moonep_rank_layout.hpp"
-#include <kernels/mega_moe/common/moonep_small_replicas.hpp>
+#include "kernels/mega_moe/balance/moonep_rank_layout.hpp"
+#include <kernels/mega_moe/balance/moonep_small_replicas.hpp>
 
 #include <algorithm>
 #include <array>

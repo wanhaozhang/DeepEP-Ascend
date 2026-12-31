@@ -2,7 +2,7 @@
 
 #include "kernel_operator.h"
 #include "shmem.h"
-#include "../mega_moe/common/mega_moe_forward_combine_peers.hpp"
+#include "../common/mega_moe_forward_combine_peers.hpp"
 
 namespace MegaMoeUrma {
 

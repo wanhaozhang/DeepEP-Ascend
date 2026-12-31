@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <type_traits>
 
-#include "kernels/mega_moe/common/moonep_rank_layout.hpp"
+#include "kernels/mega_moe/balance/moonep_rank_layout.hpp"
 
 using namespace MegaMoeBalance;
 

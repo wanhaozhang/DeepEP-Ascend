@@ -44,8 +44,8 @@
 #include "common/mega_moe_udma_qp.hpp"
 #include "common/mega_moe_forward_combine_peers.hpp"
 #ifdef DEEPEP_MEGAMOE_UDMA
-#include "../mega_moe_urma/mega_moe_dispatch.hpp"
-#include "../mega_moe_urma/mega_moe_combine.hpp"
+#include "stage/mega_moe_udma_dispatch.hpp"
+#include "stage/mega_moe_udma_combine.hpp"
 #endif
 #include <type_traits>
 

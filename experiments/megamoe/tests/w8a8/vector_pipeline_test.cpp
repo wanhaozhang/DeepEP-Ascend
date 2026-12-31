@@ -8,7 +8,7 @@
 
 #include "kernels/mega_moe/common/mega_moe_bf16_layout.hpp"
 #include "kernels/mega_moe/common/mega_moe_w8a8_saved_layout.hpp"
-#include "kernels/mega_moe/common/mega_moe_w8a8_vector_pipeline.hpp"
+#include "kernels/mega_moe/stage/mega_moe_w8a8_vector_pipeline.hpp"
 
 namespace {
 using namespace MegaMoeTrainW8A8;

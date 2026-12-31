@@ -20,8 +20,8 @@
 #include "common/mega_moe_forward_combine_peers.hpp"
 #include "stage/mega_moe_combine_send.hpp"
 #ifdef DEEPEP_MEGAMOE_UDMA
-#include "../mega_moe_urma/mega_moe_dispatch.hpp"
-#include "../mega_moe_urma/mega_moe_combine.hpp"
+#include "stage/mega_moe_udma_dispatch.hpp"
+#include "stage/mega_moe_udma_combine.hpp"
 #endif
 #include "tla/layout.hpp"
 #include "epilogue/block_epilogue_swiglu_bf16.hpp"

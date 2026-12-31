@@ -33,7 +33,7 @@ def test_single_source_planner():
         "balance.hpp",
         "kernels/mega_moe/moonep_rank.cpp",
         "kernels/mega_moe/common/mega_moe_balance_layout.hpp",
-        "kernels/mega_moe/common/moonep_rank_layout.hpp",
+        "kernels/mega_moe/balance/moonep_rank_layout.hpp",
     ):
         assert (CSRC / name).is_file()
         assert not (CSRC / "w8a8").exists()

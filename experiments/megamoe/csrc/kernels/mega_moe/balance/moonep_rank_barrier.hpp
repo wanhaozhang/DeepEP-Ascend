@@ -1,5 +1,5 @@
 #pragma once
-#include "mega_moe_balance_layout.hpp"
+#include "../common/mega_moe_balance_layout.hpp"
 namespace MegaMoeBalance {
 using namespace AscendC;
 // Balance owns separate peer-arrival lines and one counter line per AIV.

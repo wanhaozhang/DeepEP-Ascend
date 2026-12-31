@@ -115,7 +115,7 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
                 MegaMoeUrma::PutIndexedRows<false>(Peer(a.rank, peer.result + colBytes), src + uint64_t(gFirst) * rowBytes,
                                                    span, rowBytes, sendBytes, target, BackwardUdmaQueue(),
                                                    reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()), EVENT_ID3,
-                                                   [&](uint32_t i) __aicore__ { return dstSlot(first + subStart + i); },
+                                                   [&](uint32_t i) __aicore__ { return dstSlot(first + i); },
                                                    wqeRows);
 #ifdef DEEPEP_MEGAMOE_TIMER
                 if (window.rows == 0) {
@@ -156,7 +156,7 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
                         SetFlag<HardEvent::MTE2_MTE3>(ev);
                         WaitFlag<HardEvent::MTE2_MTE3>(ev);
                         for (uint32_t j = 0U; j < batch; ++j) {
-                            DataCopy(gmDst[dstSlot(first + subStart + off + j) * rowBytes], buf[j * rowBytes], rowBytes);
+                            DataCopy(gmDst[dstSlot(first + off + j) * rowBytes], buf[j * rowBytes], rowBytes);
                         }
                         SetFlag<HardEvent::MTE3_MTE2>(ev);
                         off += batch;
@@ -166,7 +166,7 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
                     MegaMoeImpl::SyncFuncStatic<HardEvent::MTE3_S, EVENT_ID4>();
                 } else {
                     for (uint32_t i = 0U; i < span; ++i)
-                        Copy(reinterpret_cast<uint64_t>(dst) + dstSlot(first + subStart + i) * rowBytes,
+                        Copy(reinterpret_cast<uint64_t>(dst) + dstSlot(first + i) * rowBytes,
                              reinterpret_cast<uint64_t>(src) + uint64_t(gFirst + i) * rowBytes, sendBytes);
                 }
             }

@@ -23,6 +23,7 @@
 #include "mega_moe_optimized_tiling.hpp"
 #endif
 
+#if DEEPEP_MEGAMOE_BUILD_INFERENCE
 namespace deepep::megamoe {
 
 std::tuple<torch::Tensor, torch::Tensor> Plan::forward(

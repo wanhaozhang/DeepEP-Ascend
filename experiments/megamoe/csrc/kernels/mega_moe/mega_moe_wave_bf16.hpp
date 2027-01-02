@@ -779,8 +779,8 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::Unpermute()
                             topK_ <= Plan::kIndexElements / group;
     if (MegaMoeBF16Routing::TryUnpermute<TopkWeightT, false, HasDropped>(
             params_.workspaceInfo.expandedRowIdxGather, params_.peermemInfo.ptrD, params_.y2GmAddr, k_, topK_,
-            interleave ? group * aivCoreIdx_ : coreOffset, coreLen, Catlass::Arch::Ascend950::UB_SIZE,
-            params_.probsGmAddr, params_.tilingData->routeWeightBeforeGmm2 == 0U, sharedOutput, sharedReady,
+            interleave ? group * aivCoreIdx_ : coreOffset, coreLen, Plan::kHybridUbBytes, params_.probsGmAddr,
+            params_.tilingData->routeWeightBeforeGmm2 == 0U, sharedOutput, sharedReady,
             interleave ? blockAivNum_ : 1U)) {
         return;
     }

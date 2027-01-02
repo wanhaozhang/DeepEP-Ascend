@@ -2083,10 +2083,15 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteBackward(bool 
     }
     const auto& shared = params_.tilingData->shared;
     const auto sharedDx = shared.separateOutput ? 0ULL : shared.dx;
-    if (sharedDx && MegaMoeBF16Routing::TryUnpermute<TopkWeightT, true, HasDropped>(
-                        params_.workspaceInfo.expandedRowIdxGather, params_.peermemInfo.ptrD,
-                        params_.y2GmAddr, k_, topK_, coreOffset, coreLen, Catlass::Arch::Ascend950::UB_SIZE,
-                        nullptr, false, reinterpret_cast<GM_ADDR>(sharedDx))) {
+    if (sharedDx) {
+        if (!MegaMoeBF16Routing::TryUnpermute<TopkWeightT, true, HasDropped>(
+                params_.workspaceInfo.expandedRowIdxGather, params_.peermemInfo.ptrD, params_.y2GmAddr, k_, topK_,
+                coreOffset, coreLen, MegaMoeBF16Routing::UnpermutePlan::kHybridUbBytes, nullptr, false,
+                reinterpret_cast<GM_ADDR>(sharedDx))) {
+            MegaMoeBF16Routing::UnpermuteByHiddenChunk<TopkWeightT, HasDropped, true>(
+                params_.workspaceInfo.expandedRowIdxGather, params_.peermemInfo.ptrD, params_.y2GmAddr, k_, topK_,
+                coreOffset, coreLen, nullptr, false, reinterpret_cast<GM_ADDR>(sharedDx));
+        }
         return;
     }
 

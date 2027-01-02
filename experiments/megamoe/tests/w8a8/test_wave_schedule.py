@@ -150,18 +150,24 @@ def test_g2_sequence_slot_isolation():
     """Verify G2_SEQUENCE handoff slots 0..5 cannot alias DB_SEQUENCE and host/device replay flags align."""
     stage = Path(__file__).resolve().parents[2] / "csrc/kernels/mega_moe/stage" / "mega_moe_w8a8_schedule_backward.hpp"
     source = stage.read_text(encoding="utf-8")
-    # Both ownerDp (slots 2,3,5) and ownerFold (slot 4) must require a.experts >= 6U.
+    # ownerDp (slots 0..3) requires a.experts >= 4U; balanceOwner (slot 5) and ownerFold (slot 4) require a.experts >= 6U.
     dp_decl = source[source.index("const bool ownerDp =") : source.index(";", source.index("const bool ownerDp ="))]
+    bal_decl = source[
+        source.index("gradientTiles_.balanceOwner =") : source.index(
+            ";", source.index("gradientTiles_.balanceOwner =")
+        )
+    ]
     fold_decl = source[
         source.index("const bool ownerFold =") : source.index(";", source.index("const bool ownerFold ="))
     ]
-    assert "a.experts >= 6U" in dp_decl, dp_decl
+    assert "a.experts >= 4U" in dp_decl, dp_decl
+    assert "a.experts >= 6U" in bal_decl, bal_decl
     assert "a.experts >= 6U" in fold_decl, fold_decl
-    # Verify FlagAddress non-overlap for every legal experts >= 6.
-    for experts in (6, 8, 16, 32):
+    # Verify FlagAddress non-overlap: slots 0..3 for experts in (4, 5) and slots 0..5 for experts >= 6.
+    for experts, used_slots in ((4, 4), (5, 4), (6, 6), (8, 6), (16, 6), (32, 6)):
         vcores = 64
-        g2_lines = {(2 * experts + e) * vcores + w for e in range(6) for w in range(vcores)}
+        g2_lines = {(2 * experts + e) * vcores + w for e in range(used_slots) for w in range(vcores)}
         db_lines = {(3 * experts + e) * vcores + w for e in range(experts) for w in range(vcores)}
-        assert g2_lines.isdisjoint(db_lines), (experts, len(g2_lines & db_lines))
+        assert g2_lines.isdisjoint(db_lines), (experts, used_slots, len(g2_lines & db_lines))
     # Verify a.pipeline zeroing matches backward.cpp has_replay_flags.
     assert "const bool hasReplayFlags = shared || replayByExpert || (SaveMode() == kSaveNone && a.replaySourceX);" in source

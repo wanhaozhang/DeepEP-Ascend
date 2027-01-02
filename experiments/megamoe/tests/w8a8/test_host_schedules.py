@@ -68,6 +68,7 @@ def run_fixture(w8a8_includes, tmp_path):
         "route_split",
         "replica_window",
         "balance_layout",
+        "wgrad_schedule",
     ],
 )
 def test_device_schedules(run_fixture, fixture):

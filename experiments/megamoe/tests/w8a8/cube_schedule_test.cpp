@@ -217,7 +217,15 @@ void CheckDw1Sharing()
     assert(!ShouldShareDw1(32, 16, 4, 196, 4096));
     assert(!ShouldShareDw1(32, 24, 4, 31, 4096));
     assert(!ShouldShareDw1(32, 24, 1, 196, 4096));
-    assert(ShouldShareDw1(32, 24, 4, 196, 4096));
+    assert(!ShouldShareDw1(32, 24, 4, 196, 4096));
+    assert(ShouldShareDw1(32, 24, 6, 196, 4096));
+    assert(ShouldShareDw1(32, 24, 7, 784, 4096));
+    assert(!ShouldShareDw1(32, 24, 7, 784, 8192));
+    assert(ShouldShareDw1(32, 24, 7, 784, 4096, true));
+    assert(!ShouldShareDw1(32, 24, 7, 784, 6144, true));
+    assert(!ShouldShareDw1(32, 24, 7, 784, 8192, true));
+    assert(ShouldShareDw1(32, 24, 7, 384, 4096, true));
+    assert(!ShouldShareDw1(32, 24, 7, 384, 6144, true));
     for (uint32_t cubes : {8U, 16U, 24U, 32U, 48U}) {
         const uint32_t lanes = 3U * cubes / 4U;
         for (uint32_t jobs : {cubes, cubes + 1U, 196U, 504U}) {

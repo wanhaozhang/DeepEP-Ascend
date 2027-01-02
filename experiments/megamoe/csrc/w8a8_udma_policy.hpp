@@ -72,7 +72,8 @@ inline uint32_t FlexBackwardTransport(const MegaMoeTrainW8A8::TrainParams& a)
         (!noShared &&
          !(a.shared.quantizeBackwardTokens ||
            MegaMoeTrainW8A8::HasExternalSharedBackwardOperands(a.shared)))) return 0U;
-    const uint32_t flags = UseW8A8UdmaSchedule(a.udmaStages) ? flexbal::DefaultBackwardFlags(a) : 0U;
+    uint32_t flags = UseW8A8UdmaSchedule(a.udmaStages) ? flexbal::DefaultBackwardFlags(a) : 0U;
+    flags |= MegaMoeTrainW8A8::kDisableBalancedSplitDy;
     return flexbal::EligibleBackwardFlags(a, flags);
 }
 

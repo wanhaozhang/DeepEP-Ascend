@@ -32,6 +32,37 @@ MEGA_MOE_UDMA_QP_HD constexpr uint32_t W8A8UdmaQueueForOwner(
     return InterleavedUdmaQueue(owner, rank);
 }
 
+// BS-adaptive even/odd QP partition for 56-QP W8A8 training forward (32 token + 24 weight):
+//   BS <= 2048:        Token 16:16 (baseline 0..31 with rank rotation), Weight 12:12 (32..55)
+//   2048 < BS <= 4096: Token 20:12 (0,2..38 + 1,3..23),                 Weight  8:16 (40..54 + 25..55)
+//   BS > 4096:         Token 24:8  (0,2..46 + 1,3..15),                 Weight  4:20 (48..54 + 17..55)
+MEGA_MOE_UDMA_QP_HD constexpr uint32_t W8A8ForwardTokenEvenQps(uint32_t bs)
+{
+    return bs <= 2048U ? 16U : (bs <= 4096U ? 20U : 24U);
+}
+
+MEGA_MOE_UDMA_QP_HD constexpr uint32_t W8A8ForwardTokenUdmaQueue(
+    uint32_t owner, uint32_t rank, uint32_t world, uint32_t ranksPerNode, uint32_t workers, uint32_t bs)
+{
+    if (workers == 32U && bs > 2048U) {
+        const uint32_t evenQps = W8A8ForwardTokenEvenQps(bs);
+        return owner < evenQps ? (owner << 1U) : (((owner - evenQps) << 1U) | 1U);
+    }
+    return W8A8UdmaQueueForOwner(owner, rank, world, ranksPerNode, workers);
+}
+
+MEGA_MOE_UDMA_QP_HD constexpr uint32_t W8A8ForwardWeightUdmaQueue(uint32_t blockNum, uint32_t blockIdx, uint32_t bs)
+{
+    if (blockNum == 32U && bs > 2048U) {
+        const uint32_t evenQps = W8A8ForwardTokenEvenQps(bs);
+        const uint32_t weightEven = 28U - evenQps;
+        const uint32_t tokenOdd = 32U - evenQps;
+        return blockIdx < weightEven ? ((evenQps + blockIdx) << 1U)
+                                     : (((tokenOdd + blockIdx - weightEven) << 1U) | 1U);
+    }
+    return blockNum + blockIdx;
+}
+
 MEGA_MOE_UDMA_QP_HD constexpr uint32_t TrainingUdmaQueueForOwner(
     uint32_t owner, uint32_t rank, uint32_t world, uint32_t ranksPerNode, uint32_t workers)
 {

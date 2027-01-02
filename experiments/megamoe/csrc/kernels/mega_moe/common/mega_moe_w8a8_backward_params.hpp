@@ -69,8 +69,8 @@ enum BackwardTransportBit : uint32_t {
     kDpOverlap = 65536U,
     kMixedW1Pull = 1U << 17,
     kOwnerDwGet = 1U << 18,
-    // Owner-only GET keeps the existing token teams and W2.T transfer.
     kOwnerAllPeerGet = 1U << 19,
+    kDisableBalancedSplitDy = 1U << 20,
     kReuseOwnerList = 1U << 21
 };
 
@@ -151,7 +151,7 @@ constexpr bool UsesWaveBackwardParams(const TrainParams& a)
 }
 
 struct PeerLayout {
-    uint64_t signals, numTokens, xq, result, dp, replayX, total;
+    uint64_t signals, numTokens, ownerNode, xq, result, dp, replayX, total;
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
     __host_aicore__
 #elif defined(__CCE__)
@@ -164,7 +164,8 @@ struct PeerLayout {
         // tolerate a faster rank advancing without losing a previous signal.
         signals = 0;
         numTokens = 3ULL * world * 64;
-        xq = (numTokens + 512 + 511) / 512 * 512;
+        ownerNode = numTokens + 512;
+        xq = (ownerNode + 4096 + 511) / 512 * 512;
         result = xq + uint64_t(maxTokens) * h * sizeof(uint16_t);
         dp = result + uint64_t(maxTokens) * topk * h * sizeof(uint16_t);
         const uint64_t end = dp + uint64_t(maxTokens) * topk * (topkWeightType ? 4U : 2U);
@@ -173,4 +174,120 @@ struct PeerLayout {
         total = (total + 2097151) / 2097152 * 2097152;
     }
 };
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#elif defined(__CCE__)
+__host__ __aicore__
+#endif
+constexpr bool BackwardIsSameNode(uint32_t rank, uint32_t peer, uint32_t ranksPerNode)
+{
+    return ranksPerNode == 0U || (rank / ranksPerNode) == (peer / ranksPerNode);
+}
+
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#elif defined(__CCE__)
+__host__ __aicore__
+#endif
+constexpr uint32_t SplitDyCapacityHint(uint32_t tokens, uint32_t topk, uint32_t capacity)
+{
+    const uint64_t live = uint64_t(tokens) * topk;
+    const uint64_t scaled = (live * 115ULL + 99ULL) / 100ULL;
+    const uint64_t withSlack = scaled > live + 256ULL ? scaled : live + 256ULL;
+    const uint64_t aligned = ((withSlack + 255ULL) / 256ULL) * 256ULL;
+    return aligned < capacity ? static_cast<uint32_t>(aligned) : capacity;
+}
+
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#elif defined(__CCE__)
+__host__ __aicore__
+#endif
+constexpr uint32_t SplitDyCapacityBound(const TrainParams& a, uint32_t totalRows = 0U)
+{
+    if ((a.backwardTransportFlags & kDisableBalancedSplitDy) == 0U ||
+        a.fwdW1Reserved == 0U || a.fwdW1Reserved >= a.capacity) {
+        return a.capacity;
+    }
+    const uint64_t liveAligned = totalRows > 0U ? ((uint64_t(totalRows) + 255ULL) / 256ULL) * 256ULL : 0ULL;
+    const uint64_t bound = liveAligned > a.fwdW1Reserved ? liveAligned : uint64_t(a.fwdW1Reserved);
+    return bound < a.capacity ? static_cast<uint32_t>(bound) : a.capacity;
+}
+
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#elif defined(__CCE__)
+__host__ __aicore__
+#endif
+constexpr bool ShouldDisableBalancedSplitDy(const TrainParams& a, bool hasReplicatedHome)
+{
+    return (a.backwardTransportFlags & kDisableBalancedSplitDy) != 0U && !hasReplicatedHome;
+}
+
+struct GemmL2Hints {
+    bool cacheA;
+    bool cacheB;
+    bool cacheScaleA;
+    bool cacheScaleB;
+};
+
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#elif defined(__CCE__)
+__host__ __aicore__
+#endif
+constexpr GemmL2Hints ComputeGemmL2Hints(uint32_t m, uint32_t n, uint32_t k, bool weightOrder,
+                                         bool transposeWeightGrad, bool cacheScaleB = false)
+{
+    (void)weightOrder;
+    // GemmIdentityBlockSwizzle<3,1> and SwizzleWeightTile keep each wave's active
+    // A/B tiles inside L2 (~6-14 MiB) for 4x-8x intra-wave reuse across all K.
+    if (transposeWeightGrad) {
+        const bool cacheStream = m > 256U;
+        const bool cacheHot = n > 256U;
+        // Stream non-reused ga on multi-band weight-grad GEMMs when 4x8 wave exceeds ~96 MiB L2;
+        // preserve n <= 2048 (e.g. Case 2 dW2) where ga fits and is reused 24x across M-bands.
+        const bool streamToL2 = cacheStream && !(k >= 24576U && m >= 4096U && n > 2048U);
+        return {streamToL2, cacheHot, streamToL2, cacheScaleB || cacheHot};
+    }
+    const bool cacheA = n > 256U;
+    const bool cacheB = m > 256U;
+    return {cacheA, cacheB, cacheA, cacheScaleB || cacheB};
+}
+
+enum class BackwardGuardrailStatus : uint8_t {
+    Ok = 0,
+    InvalidWorld = 1,
+    InvalidExperts = 2,
+    CapacityOverflow = 3,
+    ScratchExceedsHbm = 4
+};
+
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#elif defined(__CCE__)
+__host__ __aicore__
+#endif
+constexpr BackwardGuardrailStatus CheckBackwardGuardrails(uint32_t world, uint32_t experts, uint32_t tokens,
+                                                          uint32_t maxTokens, uint32_t topk, uint32_t capacity,
+                                                          uint32_t hidden, uint32_t ffn, uint64_t scratchBytes,
+                                                          uint64_t deviceTotalHbmBytes = 0ULL,
+                                                          uint64_t deviceFreeHbmBytes = 0ULL)
+{
+    if (world == 0U || world > MegaMoeBalance::kMaxWorld) return BackwardGuardrailStatus::InvalidWorld;
+    if (experts == 0U || hidden == 0U || ffn == 0U || topk == 0U) return BackwardGuardrailStatus::InvalidExperts;
+    if (tokens == 0U || tokens > maxTokens || uint64_t(maxTokens) * topk > 0xffffffffULL || capacity == 0U) {
+        return BackwardGuardrailStatus::CapacityOverflow;
+    }
+    if (uint64_t(capacity) * hidden > (1ULL << 40) || uint64_t(capacity) * ffn > (1ULL << 40) ||
+        scratchBytes == 0ULL) {
+        return BackwardGuardrailStatus::CapacityOverflow;
+    }
+    if ((deviceTotalHbmBytes > 0ULL && scratchBytes > deviceTotalHbmBytes) ||
+        (deviceFreeHbmBytes > 0ULL && scratchBytes > deviceFreeHbmBytes)) {
+        return BackwardGuardrailStatus::ScratchExceedsHbm;
+    }
+    return BackwardGuardrailStatus::Ok;
+}
+
 }  // namespace MegaMoeTrainW8A8

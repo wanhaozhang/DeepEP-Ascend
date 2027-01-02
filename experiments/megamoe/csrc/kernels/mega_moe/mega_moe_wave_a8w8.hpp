@@ -20,6 +20,7 @@
 #include "kernel_operator.h"
 #include "kernel_tiling/kernel_tiling.h"
 #include "shmem.h"
+#include "common/w2_probe.hpp"
 #include "mc2_common/mc2_kernel_utils.hpp"
 #include "kernel_operator_list_tensor_intf.h"
 #include "common/mega_moe_types.hpp"
@@ -936,6 +937,17 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     const uint32_t home = weightWorkers ? replica_.desc[MegaMoeBalance::kHomeExperts] : 0U;
     const uint32_t physicalSlots = weightWorkers ? replica_.desc[MegaMoeBalance::kPhysicalExperts] : 0U;
     const bool useWindow = MegaMoeBalance::UseForwardReplicaWindow(weightWorkers, k_, params_.tilingData->hiddenDim / 2);
+    // Full-UDMA FlexBal forward must stay on the 56-QP window path (never
+    // fall back to MTE replica reads or the all-slot SQ schedule).
+    // One 4-WQE W1 aggregate needs 256 bytes. Dispatch excluded a full
+    // 256-index page and the staged WQEs have been copied before returning.
+    static_assert(MAX_DISPATCH_BUFFER_COUNT >= 4);
+    W2Probe w2{};
+    const bool useW2Probe = MegaMoeTransport::W8A8StageMask(params_.tilingData->udmaStages) == 31U &&
+                            replica_.desc && (worldSize_ == 32U || worldSize_ == 64U);
+    if (useW2Probe && (blockNum_ != 32U || weightWorkers != 24U || !useWindow ||
+                       aclshmemi_udma_qp_info_fetch()->qp_num != 56U || !useAsyncUrma ||
+                       !params_.workspaceInfo.dispatchStaging || !home || physicalSlots != 2U * home)) trap();
     const auto lookupReplica = [&](uint32_t slot) __aicore__ -> int32_t {
         auto* map = reinterpret_cast<__gm__ int32_t*>(replica_.desc[MegaMoeBalance::kPhysicalMap]);
         return ReadGmByPassDCache(map + rankId_ * physicalSlots + slot);
@@ -946,21 +958,41 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         worldSize_, rankId_, tokenDispatchConfig_.ranksPerNode, home, physicalSlots, k_,
         params_.tilingData->hiddenDim / 2U);
     const auto submit = [&](uint32_t slot, uint32_t expert, uint32_t matrix, uint32_t begin, uint32_t end) __aicore__ {
-        SubmitForwardReplicaGet(slot, expert, matrix, begin, end, weightWorkers);
+        const bool remote = SubmitForwardReplicaGet(slot, expert, matrix, begin, end, weightWorkers);
+        if (useW2Probe && remote && matrix == 1U) {
+            const uint32_t step = MegaMoeBalance::ForwardReplicaGetRows(
+                weightWorkers, k_, params_.tilingData->hiddenDim / 2, matrix);
+            w2.Capture(expert / home, ForwardWeightUdmaQueue(params_, blockNum_, blockIdx_),
+                       (end - begin + step - 1U) / step, producedWaves);
+        }
     };
     const auto retire = [&](uint32_t slot, uint32_t expert, uint32_t matrix, uint32_t begin, uint32_t end) __aicore__ {
         const uint32_t owner = expert / home;
-        const uint32_t weightQp = blockNum_ + blockIdx_;
+        const uint32_t weightQp = ForwardWeightUdmaQueue(params_, blockNum_, blockIdx_);
         const uint32_t f = params_.tilingData->hiddenDim / 2;
         MegaMoeTrainTimerPassiveScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_OWNER_W1_PUSH,
                                             slot, begin, end - begin, weightQp, 256, 256, matrix ? f : k_,
                                             matrix ? k_ : f, 0x4712U, owner);
+        const bool tracked = useW2Probe && matrix == 1U && owner != rankId_;
+        if (tracked) w2.Check(owner, weightQp);
         aclshmemx_udma_qp_quiet(static_cast<int>(owner), weightQp);
+        if (tracked) {
+            if (w2.state->cq_tail != w2.target) trap();
+            w2.state = nullptr;
+        }
         DataSyncBarrier<MemDsbT::ALL>();
         window.PublishLines(blockIdx_, weightWorkers, blockNum_, [&](uint32_t line) __aicore__ {
             WriteGmByPassDCache(replica_.Line(matrix, slot, line), int32_t(end / 256U));
         });
         DataSyncBarrier<MemDsbT::ALL>();
+    };
+    // Retire only this prefix. Advance() remains the sole slot/matrix
+    // transition and issues lookahead only after the dispatch turn ends.
+    const auto tryW2 = [&]() __aicore__ {
+        if (w2.state && w2.Ready()) {
+            retire(window.slot, window.expert, window.matrix, window.published, window.issued);
+            window.published = window.issued;
+        }
     };
     const uint32_t nodeExperts = tokenDispatchConfig_.ranksPerNode * (physicalSlots / 2U);
     const auto advanceReplica = [&](bool beforeDispatch, const ExpertTokenPosition& end) __aicore__ {
@@ -975,7 +1007,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         const bool empty = wideUrmaPeers ? replicaPeers.Empty<true>() : replicaPeers.Empty<false>();
         if (empty) return;
         if (!empty) {
-            const uint32_t weightQp = blockNum_ + blockIdx_;
+            const uint32_t weightQp = ForwardWeightUdmaQueue(params_, blockNum_, blockIdx_);
             const auto retireWord = [&](uint32_t word) __aicore__ {
                 uint64_t mask = replicaPeers.words[word];
                 while (mask != 0ULL) {
@@ -1209,7 +1241,16 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                            uint64_t(limits.maximum) * commonConfig_.worldSize >= 2ULL * limits.total;
         }
 #endif
-        const uint32_t stepRows = (!frontload && sentWaves == producedWaves) ? UINT32_MAX : dispatchRows;
+        uint32_t stepRows = (!frontload && sentWaves == producedWaves) ? UINT32_MAX : dispatchRows;
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+        if (w2.state) {
+            tryW2();
+            // A miss hands this SAME AIV1 the next independent UDMA Token slice.
+            // The stride remains constant until the end of this wave.
+            // Do not change exchanged bands or the first wave peer mapping.
+            if (w2.state && !frontload && producedWaves != 0U) stepRows = 8U;
+        }
+#endif
         bool initialPeers = false;
 #ifdef DEEPEP_MEGAMOE_UDMA
         // The first wave has no Y in flight. Never exchange ownership
@@ -1232,6 +1273,9 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                     tokenDispatchConfig_, commonConfig_, dispatchJob, syncWorkspaceLayout_, params_,
                     g_winRankAddr_, tokenDispatchScratch_, range, offset, stepRows, frontload, initialPeers);
             }
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+            if (w2.state) tryW2();
+#endif
             // The previous send can arm this only when a next turn was
             // guaranteed. Packed GETs may quiet a subset of the same QPs.
             // Keep the entire dirty mask and publish notices only after
@@ -1249,7 +1293,15 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
             if (submitWeights) {
                 if (trainingTimer_) trainingTimer_->SetWave(producedWaves);
                 if (useWindow) {
-                    if (window.slot < physicalSlots) advanceReplica(false, range.end);
+                    // Keep an unneeded W2 across a wave when possible. Never
+                    // block Combine on a needed weight. Force at use, reuse,
+                    // exit, no progress or two waves of bounded lookahead.
+                    const bool carry = w2.state && !slots && producedWaves - w2.wave < 2U &&
+                        range.end.globalTokenIndex > range.begin.globalTokenIndex &&
+                        range.end.expertIdx < physicalSlots &&
+                        (range.end.expertIdx < window.slot ||
+                         (range.end.expertIdx == window.slot && range.end.tokenIndexInExpert == 0U));
+                    if (!carry && window.slot < physicalSlots) advanceReplica(false, range.end);
                 } else if (reachesReplica) {
                     retireReplica();
                 } else if (producedWaves >= 2U) {
@@ -1268,6 +1320,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     if (submitWeights) {
         if (useWindow) {
             if (window.slot < physicalSlots) advanceReplica(false, ExpertTokenPosition{physicalSlots, 0U, 0U});
+            if (w2.state) trap();
         } else {
             retireReplica();
         }
@@ -1342,7 +1395,7 @@ __aicore__ inline bool MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::SubmitF
     const uint32_t depth = matrix ? f : k_, rows = matrix ? k_ : f;
     const uint32_t halves = matrix ? 1U : 2U;
     const uint64_t plane = uint64_t(halves) * rows * depth;
-    const uint32_t qp = blockNum_ + blockIdx_;
+    const uint32_t qp = ForwardWeightUdmaQueue(params_, blockNum_, blockIdx_);
     const bool useUdma = owner != rankId_;
     auto* scratch = tokenDispatchScratch_.wqeScratch;
     const auto& w = moeWeightTensorListAddrs_;

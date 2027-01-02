@@ -131,12 +131,12 @@ __aicore__ inline SharedMXPair DxWeight(const SharedBF16Args& s, uint32_t plane)
 __aicore__ inline void MXMatmul(MegaMoeTrainW8A8::KernelGemm& gemm, SharedMXPair x, SharedMXPair w, uint64_t y,
                                 uint32_t m, uint32_t n, uint32_t k, bool syncEnd = true, bool cacheScaleB = false,
                                 bool weightOrder = false, bool fp32 = false, uint32_t firstJob = 0xffffffffU,
-                                uint32_t weightPitch = 0)
+                                uint32_t weightPitch = 0, uint32_t kPitch = 0)
 {
     auto params = MegaMoeTrainW8A8::MakeParams(
         reinterpret_cast<GM_ADDR>(x.data), reinterpret_cast<GM_ADDR>(w.data),
         reinterpret_cast<GM_ADDR>(x.scale), reinterpret_cast<GM_ADDR>(w.scale),
-        reinterpret_cast<GM_ADDR>(y), m, n, k);
+        reinterpret_cast<GM_ADDR>(y), m, n, k, kPitch);
     if (weightPitch) {
         params.layoutB = tla::MakeLayout<MegaMoeTrainW8A8::Data, Col>(weightPitch, n);
         params.layoutMxScaleB = tla::MakeMxScaleLayout<MegaMoeTrainW8A8::Scale, Col, true>(weightPitch / 32U, n);
@@ -786,9 +786,11 @@ struct ActivationCursor {
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
 // Recompute shared FP32 SwiGLU directly from BF16 s.gateUp and quantize column-axis
 // into s.mxActivationToken without intermediate BF16 rounding.
+DEEPEP_MEGAMOE_FLEX_STAGE
 __aicore__ inline void SharedTokenQuantActivationFp32(const SharedBF16Args& s, uint32_t worker, uint32_t workers)
 {
     const uint32_t pad = (s.m + 63U) / 64U * 64U;
+    const uint32_t pitch = MegaMoeTrainW8A8::SharedTokenPitch(pad, s.quantizeBackwardTokens);
     const uint32_t bands = (s.f + 127U) / 128U;
     const uint32_t tokenGroups = pad / 64U;
     const uint32_t totalTasks = bands * tokenGroups;
@@ -804,8 +806,13 @@ __aicore__ inline void SharedTokenQuantActivationFp32(const SharedBF16Args& s, u
     GlobalTensor<int8_t> dstDataGm, dstScaleGm;
     dstDataGm.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(s.mxActivationToken.data));
     dstScaleGm.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(s.mxActivationToken.scale));
-    dstDataGm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
-    dstScaleGm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+    if (s.m < 8192U) {
+        dstDataGm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+        dstScaleGm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+    } else {
+        dstDataGm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        dstScaleGm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+    }
 
     // 2-slot MTE2 input prefetch (64 KiB) + 2-slot MTE3 output ping-pong (16 KiB) + 22 KiB PIPE_V scratch = 102 KiB.
     LocalTensor<bfloat16_t> gateUb0{TPosition::VECIN, 0U, 64U * 128U};
@@ -976,13 +983,13 @@ __aicore__ inline void SharedTokenQuantActivationFp32(const SharedBF16Args& s, u
             }
             SetFlag<HardEvent::V_MTE3>(outEv);
             WaitFlag<HardEvent::V_MTE3>(outEv);
-            const uint64_t dataOff = uint64_t(feature) * pad + token + rBase;
+            const uint64_t dataOff = uint64_t(feature) * pitch + token + rBase;
             DataCopyPad(dstDataGm[dataOff], outDataUb,
-                        DataCopyExtParams{static_cast<uint16_t>(cols), 32U, 0U, pad - 32U, 0U});
+                        DataCopyExtParams{static_cast<uint16_t>(cols), 32U, 0U, pitch - 32U, 0U});
             if (half == 1U) {
-                const uint64_t scaleOff = uint64_t(feature) * (pad / 32U) + token / 32U;
+                const uint64_t scaleOff = uint64_t(feature) * (pitch / 32U) + token / 32U;
                 DataCopyPad(dstScaleGm[scaleOff], paddedScaleUb,
-                            DataCopyExtParams{static_cast<uint16_t>(cols), 2U, 0U, pad / 32U - 2U, 0U});
+                            DataCopyExtParams{static_cast<uint16_t>(cols), 2U, 0U, pitch / 32U - 2U, 0U});
             }
             SetFlag<HardEvent::MTE3_V>(outEv);
         }
@@ -1010,18 +1017,26 @@ __aicore__ inline void BackwardInputs(const SharedBF16Args& s, Catlass::Arch::Re
 
 constexpr uint32_t kSharedMxGradientJobs = 5;
 
+DEEPEP_MEGAMOE_FLEX_STAGE
 __aicore__ inline void BackwardMxProjection(const SharedBF16Args& s, MegaMoeTrainW8A8::KernelGemm& gemm,
                                              uint32_t job)
 {
     const bool fp32 = MegaMoeFlexTrain::Fp32WeightGrad(s);
     const uint32_t pad = (s.m + 63) / 64 * 64;
+    const uint32_t pitch = MegaMoeTrainW8A8::SharedTokenPitch(pad, s.quantizeBackwardTokens);
     // Rotate shared dW remainders across cores that received fewer shared dHp tiles
     // instead of stacking dW2, Gate dW1 and Up dW1 remainders on G00/G01.
+    // When transposed dW2 uses N128 tail splitting, account for its full 2*dwTail
+    // Cube footprint (dwTiles + dwTail) before rotating dW1.
     const auto rotatedFirst = [&](uint32_t dwIndex) __aicore__ -> uint32_t {
         const uint32_t w = AscendC::GetBlockNum();
         const uint32_t dhpTiles = ((s.m + 255U) / 256U) * ((s.f + 255U) / 256U);
         const uint32_t dwTiles = ((s.h + 255U) / 256U) * ((s.f + 255U) / 256U);
-        const uint32_t shift = (dhpTiles + dwIndex * dwTiles) % w;
+        const uint32_t dwTail =
+            (s.transposeWeightGrad && fp32 && ((s.h | s.f) & 255U) == 0U && pad >= 64U)
+                ? MegaMoeTrainW8A8::StandaloneDw1SplitTail(dwTiles, w)
+                : 0U;
+        const uint32_t shift = (dhpTiles + (dwIndex ? (dwTiles + dwTail + (dwIndex - 1U) * dwTiles) : 0U)) % w;
         return shift ? (AscendC::GetBlockIdx() + w - shift) % w : 0xffffffffU;
     };
     if (s.transposeWeightGrad) {
@@ -1035,28 +1050,40 @@ __aicore__ inline void BackwardMxProjection(const SharedBF16Args& s, MegaMoeTrai
         const auto params = MegaMoeTrainW8A8::MakeParams(
             reinterpret_cast<GM_ADDR>(a.data), reinterpret_cast<GM_ADDR>(b.data),
             reinterpret_cast<GM_ADDR>(a.scale), reinterpret_cast<GM_ADDR>(b.scale),
-            reinterpret_cast<GM_ADDR>(down ? s.dw2 : s.dw1), m, n, pad);
+            reinterpret_cast<GM_ADDR>(down ? s.dw2 : s.dw1), m, n, pad, pitch);
+        const uint32_t w = AscendC::GetBlockNum();
         const uint32_t first = rotatedFirst(down ? 0U : 1U);
         const uint32_t count = ((m + 255U) / 256U) * ((n + 255U) / 256U);
-        gemm.RunWeight(params, true, fp32, first == 0xffffffffU ? AscendC::GetBlockIdx() : first, count);
+        const uint32_t tail =
+            (fp32 && ((m | n) & 255U) == 0U && pad >= 64U)
+                ? MegaMoeTrainW8A8::StandaloneDw1SplitTail(count, w)
+                : 0U;
+        gemm.RunWeight(params, true, fp32, first == 0xffffffffU ? AscendC::GetBlockIdx() : first,
+                       count + tail, count - tail);
         return;
     }
     if (job == 0) {
         MXMatmul(gemm, s.mxDyToken, s.mxActivationToken, s.dw2, s.h, s.f, pad, true, false, false, fp32,
-                 rotatedFirst(0U));
+                 rotatedFirst(0U), 0U, pitch);
         return;
     }
     const uint32_t plane = (job - 1) / 2;
     const uint64_t size = uint64_t(plane) * s.h * s.f;
     if (job % 2) {
         const uint64_t dwBytes = fp32 ? sizeof(float) : sizeof(bfloat16_t);
-        MXMatmul(gemm, Offset(s.mxDzToken, uint64_t(plane) * s.f * pad), s.mxXToken,
+        MXMatmul(gemm, Offset(s.mxDzToken, uint64_t(plane) * s.f * pitch), s.mxXToken,
                  s.dw1 + size * dwBytes, s.f, s.h, pad, true, false, false, fp32,
-                 rotatedFirst(1U + plane));
+                 rotatedFirst(1U + plane), 0U, pitch);
     } else {
+        const uint32_t w = AscendC::GetBlockNum();
+        const uint32_t dhpTiles = ((s.m + 255U) / 256U) * ((s.f + 255U) / 256U);
+        const uint32_t dwTiles = ((s.h + 255U) / 256U) * ((s.f + 255U) / 256U);
+        const uint32_t dxTiles = ((s.m + 255U) / 256U) * ((s.h + 255U) / 256U);
+        const uint32_t shift = (dhpTiles + (2U + plane) * dwTiles + plane * dxTiles) % w;
+        const uint32_t firstDx = shift ? (AscendC::GetBlockIdx() + w - shift) % w : 0xffffffffU;
         MXMatmul(gemm, Offset(s.mxDz, uint64_t(plane) * s.m * s.f), DxWeight(s, plane),
                  plane ? s.dxUp : s.dxGate, s.m, s.h, s.f, true, false, false, false,
-                 0xffffffffU, s.interleavedDgrad ? 2U * s.f : 0U);
+                 firstDx, s.interleavedDgrad ? 2U * s.f : 0U);
     }
 }
 
@@ -1083,11 +1110,12 @@ __aicore__ inline void BackwardGradientsWithGemm(const SharedBF16Args& s, MegaMo
     const bool fp32 = MegaMoeFlexTrain::Fp32WeightGrad(s);
     MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_GRADS);
     const uint32_t pad = (s.m + 63) / 64 * 64;
+    const uint32_t pitch = MegaMoeTrainW8A8::SharedTokenPitch(pad, s.quantizeBackwardTokens);
     const uint64_t dwBytes = fp32 ? sizeof(float) : sizeof(bfloat16_t);
     const auto dw2Params = MegaMoeTrainW8A8::MakeParams(
         reinterpret_cast<GM_ADDR>(s.mxDyToken.data), reinterpret_cast<GM_ADDR>(s.mxActivationToken.data),
         reinterpret_cast<GM_ADDR>(s.mxDyToken.scale), reinterpret_cast<GM_ADDR>(s.mxActivationToken.scale),
-        reinterpret_cast<GM_ADDR>(s.dw2), s.h, s.f, pad);
+        reinterpret_cast<GM_ADDR>(s.dw2), s.h, s.f, pad, pitch);
     gemm.RunWeight(dw2Params, s.transposeWeightGrad, fp32);
     // dW2 only consumes dY and activation. Both dW1 layouts need all dZ producers.
     if (vectorReady) {
@@ -1104,7 +1132,7 @@ __aicore__ inline void BackwardGradientsWithGemm(const SharedBF16Args& s, MegaMo
         const auto dw1Params = MegaMoeTrainW8A8::MakeParams(
             reinterpret_cast<GM_ADDR>(s.mxDzToken.data), reinterpret_cast<GM_ADDR>(s.mxXToken.data),
             reinterpret_cast<GM_ADDR>(s.mxDzToken.scale), reinterpret_cast<GM_ADDR>(s.mxXToken.scale),
-            reinterpret_cast<GM_ADDR>(s.dw1), 2U * s.f, s.h, pad);
+            reinterpret_cast<GM_ADDR>(s.dw1), 2U * s.f, s.h, pad, pitch);
         const uint32_t dw1Tiles = ((2U * s.f + 255U) / 256U) * ((s.h + 255U) / 256U);
         uint32_t tail = 0U;
         if (DxAlreadyComputed && fp32 && ((s.h | s.f) & 255U) == 0U) {
@@ -1113,15 +1141,22 @@ __aicore__ inline void BackwardGradientsWithGemm(const SharedBF16Args& s, MegaMo
         gemm.RunWeight(dw1Params, s.transposeWeightGrad, fp32, firstDw1,
                        dw1Tiles + tail, dw1Tiles - tail);
     }
+    const uint32_t w = AscendC::GetBlockNum();
+    const uint32_t dw2Tiles = ((s.h + 255U) / 256U) * ((s.f + 255U) / 256U);
+    const uint32_t dxTiles = ((s.m + 255U) / 256U) * ((s.h + 255U) / 256U);
     for (uint32_t i = 0; i < 2; ++i) {
         uint64_t wf = uint64_t(i) * s.h * s.f;
         if (!jointDw1) {
-            MXMatmul(gemm, Offset(s.mxDzToken, uint64_t(i) * s.f * pad), s.mxXToken, s.dw1 + wf * dwBytes,
-                     s.f, s.h, pad, false, false, true, fp32);
+            const uint32_t dw1Shift = ((1U + i) * dw2Tiles) % w;
+            const uint32_t firstDw1 = dw1Shift ? (AscendC::GetBlockIdx() + w - dw1Shift) % w : 0xffffffffU;
+            MXMatmul(gemm, Offset(s.mxDzToken, uint64_t(i) * s.f * pitch), s.mxXToken, s.dw1 + wf * dwBytes,
+                     s.f, s.h, pad, false, false, true, fp32, firstDw1, 0U, pitch);
         }
         if constexpr (!DxAlreadyComputed) {
+            const uint32_t dxShift = ((2U + i) * dw2Tiles + i * dxTiles) % w;
+            const uint32_t firstDx = dxShift ? (AscendC::GetBlockIdx() + w - dxShift) % w : 0xffffffffU;
             MXMatmul(gemm, Offset(s.mxDz, uint64_t(i) * s.m * s.f), DxWeight(s, i), i ? s.dxUp : s.dxGate,
-                     s.m, s.h, s.f, false, true, false, false, 0xffffffffU, s.interleavedDgrad ? 2U * s.f : 0U);
+                     s.m, s.h, s.f, false, true, false, false, firstDx, s.interleavedDgrad ? 2U * s.f : 0U);
         }
     }
 }

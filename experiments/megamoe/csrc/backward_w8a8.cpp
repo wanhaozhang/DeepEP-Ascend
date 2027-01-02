@@ -66,9 +66,13 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     std::array<uint64_t*, 25> scratchFields{};
     size_t scratchCount = 0;
     auto reserveScratch = [&](uint64_t& field, int64_t bytes) {
+        TORCH_CHECK(bytes >= 0, "W8A8 backward negative scratch request");
+        const int64_t aligned = AlignUp(bytes, int64_t{512});
+        TORCH_CHECK(aligned <= std::numeric_limits<int64_t>::max() - scratchBytes,
+                    "W8A8 backward scratch allocation overflow");
         field = scratchBytes;
         scratchFields[scratchCount++] = &field;
-        scratchBytes += AlignUp(bytes, int64_t{512});
+        scratchBytes += aligned;
     };
 
     auto dx = torch::empty_like(dy);
@@ -82,6 +86,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     a.flexbalFastPath = flexbal_fast_path;
     a.dgradSlotBase = e - dgradSlots;
     a.fwdW1SlotBase = recompute ? (e - fwdSlots) : 0;
+    a.fwdW1Reserved = balance_map ? MegaMoeTrainW8A8::SplitDyCapacityHint(
+                                        static_cast<uint32_t>(n), static_cast<uint32_t>(k), static_cast<uint32_t>(r))
+                                  : 0U;
     if (balance_map) {
         CheckTensor(device, *balance_map, {world_, e}, torch::kInt32, "FlexBal placement");
         TORCH_CHECK(MegaMoeBalance::SupportsWorldSize(world_) && e == 2 * home && home > 0 &&
@@ -241,9 +248,14 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     // cannot reduce the storage needed by the original 64-row K layout.
     const int64_t base_rows = AlignUp(r + e * 63, int64_t{64});
     const bool internal_pitch = token_pair.empty() && e <= kMaxCachedExperts;
+    const int64_t max_pow2_experts = (internal_pitch && r >= 2048) ? e : 0;
+    const int64_t pow2_break_rows =
+        max_pow2_experts > 0
+            ? AlignUp(r + max_pow2_experts * 511, int64_t{256})
+            : 0;
     TORCH_CHECK(token_pitch_rows >= 0 && token_pitch_rows % 128 == 0 && token_pitch_rows <= r + 255 * e,
                 "Invalid W8A8 token-axis scratch row count");
-    const int64_t padded = internal_pitch ? std::max(base_rows, token_pitch_rows) : base_rows;
+    const int64_t padded = internal_pitch ? std::max({base_rows, token_pitch_rows, pow2_break_rows}) : base_rows;
     TORCH_CHECK(padded <= std::numeric_limits<uint32_t>::max(), "W8A8 token-axis row offsets overflow");
     a.tokenCapacity = padded;
     a.tokenXProvided = !token_pair.empty();
@@ -268,14 +280,39 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     const int64_t sharedCounters = balance_map ? MegaMoeImpl::SharedBackwardWaveCounters(a.shared) : 0;
     reserveScratch(a.pipeline, (flags + sharedCounters) * MegaMoeImpl::INT_CACHELINE * sizeof(int32_t));
     if (a.backwardTransportFlags & MegaMoeTrainW8A8::kOwnerGetMask) {
-        reserveScratch(a.ownerDwScratch, int64_t{MegaMoeTrainW8A8::kOwnerGetScratchLanes} *
-                                         MegaMoeTrainW8A8::kOwnerGetScratchTiles *
-                                         MegaMoeTrainW8A8::kOwnerGetTileBytes);
+        // Reserve 1024 partial tiles (128 MiB): [0, 256) Owner + [256, 512)
+        // AssistOwner and [512, 1024) exclusively for TS-RSG (32*12 + 10*12 = 504 <= 512).
+        constexpr int64_t kOwnerTotalScratchTiles =
+            std::max<int64_t>(int64_t{1024}, int64_t{MegaMoeTrainW8A8::kOwnerGetScratchLanes} *
+                                                 MegaMoeTrainW8A8::kOwnerGetScratchTiles);
+        reserveScratch(a.ownerDwScratch, kOwnerTotalScratchTiles * MegaMoeTrainW8A8::kOwnerGetTileBytes);
     }
     // Only FlexBal serializes access on the caller stream across contexts.
     torch::Tensor transient;
     auto& arena = balance_map ? flexbal_scratch_ : transient;
     if (!arena.defined() || arena.numel() < scratchBytes) {
+        size_t hbmFree = 0, hbmTotal = 0;
+        if (aclrtGetMemInfo(ACL_HBM_MEM, &hbmFree, &hbmTotal) != ACL_SUCCESS) {
+            hbmFree = 0;
+            hbmTotal = 0;
+        }
+        if (hbmFree > 0 && static_cast<uint64_t>(scratchBytes) > hbmFree) {
+            if (arena.defined()) arena.reset();
+            c10_npu::NPUCachingAllocator::emptyCache();
+            if (aclrtGetMemInfo(ACL_HBM_MEM, &hbmFree, &hbmTotal) != ACL_SUCCESS) {
+                hbmFree = 0;
+                hbmTotal = 0;
+            }
+        }
+        const auto guard = MegaMoeTrainW8A8::CheckBackwardGuardrails(
+            static_cast<uint32_t>(world_), static_cast<uint32_t>(e), static_cast<uint32_t>(n),
+            static_cast<uint32_t>(max_tokens_), static_cast<uint32_t>(k), static_cast<uint32_t>(r),
+            static_cast<uint32_t>(h), static_cast<uint32_t>(f), static_cast<uint64_t>(scratchBytes),
+            static_cast<uint64_t>(hbmTotal), static_cast<uint64_t>(hbmFree));
+        TORCH_CHECK(guard == MegaMoeTrainW8A8::BackwardGuardrailStatus::Ok,
+                    "W8A8 backward guardrail failed (status=", static_cast<int>(guard),
+                    ", world=", world_, ", capacity=", r, ", scratchBytes=", scratchBytes,
+                    ", deviceFreeHbmBytes=", hbmFree, ", deviceTotalHbmBytes=", hbmTotal, ")");
         arena = torch::empty({scratchBytes}, dy.options().dtype(torch::kUInt8));
     }
     if (balance_map) {

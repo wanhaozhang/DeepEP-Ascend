@@ -21,6 +21,7 @@
 #include "../common/mega_moe_w8a8_wgrad_schedule.hpp"
 #include "../common/mega_moe_flexbal_training.hpp"
 #include "../common/mega_moe_w8a8_cube_schedule.hpp"
+#include "../common/mega_moe_w8a8_backward_params.hpp"
 
 namespace MegaMoeTrainW8A8 {
 using MxKSegment = Catlass::Gemm::Block::MxKSegment;
@@ -95,6 +96,7 @@ class FullKGemm {
     using ActiveMmad = Catlass::Gemm::Block::MegaMoeBlockMmadMx<TunedMxPolicy, L1, L0, Data, Data, Output, void, Copy,
         Catlass::Gemm::Tile::TileMmadTla<Arch, Data, typename Copy::LayoutTagL1A>,
         true, TunedMxPolicy::kScaleStages, true, false>;
+    static constexpr bool kBackwardLookahead = ActiveMmad::CAN_TWO_STEP_LOOKAHEAD;
     ActiveMmad mm;
 #else
     typename BackwardMx<BLayout>::Mmad mm;
@@ -112,7 +114,7 @@ public:
     __aicore__ inline void PrefetchNext(const Params& p, uint32_t nextJob,
                                         uint32_t explicitM = 0xffffffffU, uint32_t explicitN = 0,
                                         bool weightOrder = false, bool cacheScaleB = false,
-                                        bool prefetchA = false)
+                                        bool prefetchA = false, bool transposeWeightGrad = false)
     {
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
         Scheduler scheduler(p.problemShape, Catlass::MatrixCoord{256U, 256U});
@@ -122,14 +124,16 @@ public:
             : Catlass::GemmCoord{explicitM, explicitN, 0};
         const auto shape = scheduler.GetActualBlockShape(coord);
         if (shape.n() != 256U || shape.k() < 64U || (shape.k() % 64U) != 0U) return;
+        const auto hints = MegaMoeTrainW8A8::ComputeGemmL2Hints(
+            p.problemShape.m(), p.problemShape.n(), p.problemShape.k(), weightOrder, transposeWeightGrad, cacheScaleB);
         AscendC::GlobalTensor<Data> gb;
         AscendC::GlobalTensor<Scale> sb;
         gb.SetGlobalBuffer((__gm__ Data*)p.ptrB);
         sb.SetGlobalBuffer((__gm__ Scale*)p.ptrMxScaleB);
-        gb.SetL2CacheHint(p.problemShape.m() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
-                                                   : AscendC::CacheMode::CACHE_MODE_DISABLE);
-        sb.SetL2CacheHint((cacheScaleB || p.problemShape.m() > 256) ? AscendC::CacheMode::CACHE_MODE_NORMAL
-                                                                    : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        gb.SetL2CacheHint(hints.cacheB ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                       : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        sb.SetL2CacheHint(hints.cacheScaleB ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                            : AscendC::CacheMode::CACHE_MODE_DISABLE);
         auto b = tla::MakeTensor(gb, p.layoutB, Catlass::Arch::PositionGM{});
         auto bs = tla::MakeTensor(sb, p.layoutMxScaleB, Catlass::Arch::PositionGM{});
         auto bv = tla::GetTile(b, tla::MakeCoord(0U, coord.n() * 256), tla::MakeShape(shape.k(), shape.n()));
@@ -139,10 +143,10 @@ public:
             AscendC::GlobalTensor<Scale> sa;
             ga.SetGlobalBuffer((__gm__ Data*)p.ptrA);
             sa.SetGlobalBuffer((__gm__ Scale*)p.ptrMxScaleA);
-            ga.SetL2CacheHint(p.problemShape.n() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
-                                                       : AscendC::CacheMode::CACHE_MODE_DISABLE);
-            sa.SetL2CacheHint(p.problemShape.n() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
-                                                       : AscendC::CacheMode::CACHE_MODE_DISABLE);
+            ga.SetL2CacheHint(hints.cacheA ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                           : AscendC::CacheMode::CACHE_MODE_DISABLE);
+            sa.SetL2CacheHint(hints.cacheScaleA ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                                : AscendC::CacheMode::CACHE_MODE_DISABLE);
             auto a = tla::MakeTensor(ga, p.layoutA, Catlass::Arch::PositionGM{});
             auto as = tla::MakeTensor(sa, p.layoutMxScaleA, Catlass::Arch::PositionGM{});
             auto av = tla::GetTile(a, tla::MakeCoord(coord.m() * 256, 0U), tla::MakeShape(shape.m(), shape.k()));
@@ -160,7 +164,8 @@ public:
                                    uint32_t singleJob = 0xffffffffU, uint32_t explicitM = 0xffffffffU,
                                    uint32_t explicitN = 0, uint32_t lastJob = 0xffffffffU,
                                    bool weightOrder = false, bool syncEnd = true, bool cacheScaleB = false,
-                                   MxKSegment segment = MxKSegment::Complete, uint32_t firstSplit = 0xffffffffU)
+                                   MxKSegment segment = MxKSegment::Complete, uint32_t firstSplit = 0xffffffffU,
+                                   uint32_t retired = 0U)
     {
         AscendC::GlobalTensor<Data> ga, gb;
         AscendC::GlobalTensor<Scale> sa, sb;
@@ -170,15 +175,17 @@ public:
         sa.SetGlobalBuffer((__gm__ Scale*)(transposeWeightGrad ? p.ptrMxScaleB : p.ptrMxScaleA));
         sb.SetGlobalBuffer((__gm__ Scale*)(transposeWeightGrad ? p.ptrMxScaleA : p.ptrMxScaleB));
         gc.SetGlobalBuffer((__gm__ Result*)p.ptrC);
-        // Cache inputs/scales in L2 whenever reused across multiple tiles (>256 along orthogonal dim).
-        ga.SetL2CacheHint(p.problemShape.n() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
-                                                   : AscendC::CacheMode::CACHE_MODE_DISABLE);
-        gb.SetL2CacheHint(p.problemShape.m() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
-                                                   : AscendC::CacheMode::CACHE_MODE_DISABLE);
-        sa.SetL2CacheHint(p.problemShape.n() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
-                                                   : AscendC::CacheMode::CACHE_MODE_DISABLE);
-        sb.SetL2CacheHint((cacheScaleB || p.problemShape.m() > 256) ? AscendC::CacheMode::CACHE_MODE_NORMAL
-                                                                    : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        // Cache reused operands in L2 while bypassing L2 on large (>48 MiB) streaming sweeps.
+        const auto hints = MegaMoeTrainW8A8::ComputeGemmL2Hints(
+            p.problemShape.m(), p.problemShape.n(), p.problemShape.k(), weightOrder, transposeWeightGrad, cacheScaleB);
+        ga.SetL2CacheHint(hints.cacheA ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                       : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        gb.SetL2CacheHint(hints.cacheB ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                       : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        sa.SetL2CacheHint(hints.cacheScaleA ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                            : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        sb.SetL2CacheHint(hints.cacheScaleB ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                            : AscendC::CacheMode::CACHE_MODE_DISABLE);
         const uint32_t m = p.problemShape.m(), n = p.problemShape.n();
         // Transposing dW swaps the operands. MakeParams gives both the same
         // physical token pitch, which can exceed the logical reduction extent.
@@ -205,10 +212,14 @@ public:
         const uint32_t first = singleJob == 0xffffffffU ? AscendC::GetBlockIdx() : singleJob;
         const uint32_t end =
             lastJob != 0xffffffffU ? lastJob : (singleJob == 0xffffffffU ? scheduler.GetCoreLoops() : singleJob + 1);
-        for (uint32_t job = first; job < end; job += AscendC::GetBlockNum()) {
+        const uint32_t step = AscendC::GetBlockNum();
+        PendingTiles live{retired};
+        for (uint32_t job = live.Next(first, step); job < end;) {
+            const uint32_t nextJob = live.Next(job + step, step);
             // A split weight-gradient tail gives two consecutive owners to each logical tile.
             const bool split = job >= firstSplit;
             const uint32_t logical = split ? firstSplit + (job - firstSplit) / 2U : job;
+            const uint32_t splitColOff = split ? ((job - firstSplit) & 1U) * 128U : 0U;
             auto coord = explicitM == 0xffffffffU
                              ? (weightOrder ? WeightBlockCoord(p.problemShape, logical) : scheduler.GetBlockCoord(logical))
                              : Catlass::GemmCoord{explicitM, explicitN, 0};
@@ -220,7 +231,7 @@ public:
                 shape = Catlass::GemmCoord{shape.n(), shape.m(), shape.k()};
             }
             // Split physical N after the optional operand swap. Both halves retain full K.
-            const uint32_t col = coord.n() * 256U + (split ? ((job - firstSplit) & 1U) * 128U : 0U);
+            const uint32_t col = coord.n() * 256U + splitColOff;
             if (split) shape = Catlass::GemmCoord{shape.m(), 128U, shape.k()};
             auto av = tla::GetTile(a, tla::MakeCoord(coord.m() * 256, 0U), tla::MakeShape(shape.m(), shape.k()));
             auto bv = tla::GetTile(b, tla::MakeCoord(0U, col), tla::MakeShape(shape.k(), shape.n()));
@@ -228,21 +239,20 @@ public:
             auto bvs = tla::GetTile(bs, tla::MakeCoord(0U, col), tla::MakeShape(shape.k() / 32, shape.n()));
             const uint32_t packedCols = (transposeWeightGrad ? m : n) / 256U;
             const uint32_t outRow = packedPartial ? (coord.m() * packedCols + coord.n()) * 256 : coord.m() * 256;
-            const uint32_t outCol = packedPartial ? 0U : col;
+            const uint32_t outCol = packedPartial ? splitColOff : col;
             auto cv = tla::GetTile(c, tla::MakeCoord(outRow, outCol), tla::MakeShape(shape.m(), shape.n()));
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
             if constexpr (std::is_same_v<Result, float>) {
                 // Check physical M/N after transposition and any dW tail split.
                 if (weightOrder && segment == MxKSegment::Complete &&
                     UseDualNWeightTile(shape.m(), shape.n(), shape.k())) {
-                    mm.template operator()<true>(av, bv, cv, shape, avs, bvs, {}, segment);
+                    mm.template operator()<true, false>(av, bv, cv, shape, avs, bvs, {}, segment);
                 } else {
-                    mm(av, bv, cv, shape, avs, bvs, {}, segment);
+                    mm.template operator()<false, kBackwardLookahead>(av, bv, cv, shape, avs, bvs, {}, segment);
                 }
             } else {
-                mm(av, bv, cv, shape, avs, bvs, {}, segment);
+                mm.template operator()<false, kBackwardLookahead>(av, bv, cv, shape, avs, bvs, {}, segment);
             }
-            const uint32_t nextJob = job + AscendC::GetBlockNum();
             if (explicitM == 0xffffffffU && nextJob < end && nextJob < firstSplit) {
                 auto ncoord = weightOrder ? WeightBlockCoord(p.problemShape, nextJob)
                                           : scheduler.GetBlockCoord(nextJob);
@@ -266,6 +276,7 @@ public:
 #else
             mm(av, bv, cv, shape, avs, bvs);
 #endif
+            job = nextJob;
         }
         if (singleJob == 0xffffffffU && syncEnd) AscendC::PipeBarrier<PIPE_ALL>();
     }
@@ -282,7 +293,7 @@ public:
     template <class WaitReplica, class PublishJob>
     __aicore__ inline void RunDxRange(const Gemm::Params& p, uint32_t firstJob, uint32_t dxBatch,
                                       bool replicaWeights, WaitReplica&& waitReplica, PublishJob&& publishJob,
-                                      uint32_t retired = 0U)
+                                      uint32_t retired = 0U, bool allowReplicaPrefetch = false)
     {
         AscendC::GlobalTensor<Data> ga, gb;
         AscendC::GlobalTensor<Scale> sa, sb;
@@ -292,13 +303,15 @@ public:
         sa.SetGlobalBuffer((__gm__ Scale*)p.ptrMxScaleA);
         sb.SetGlobalBuffer((__gm__ Scale*)p.ptrMxScaleB);
         gc.SetGlobalBuffer((__gm__ Output*)p.ptrC);
+        const auto hints = MegaMoeTrainW8A8::ComputeGemmL2Hints(
+            p.problemShape.m(), p.problemShape.n(), p.problemShape.k(), false, false, true);
         gc.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-        ga.SetL2CacheHint(p.problemShape.n() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
-                                                   : AscendC::CacheMode::CACHE_MODE_DISABLE);
-        gb.SetL2CacheHint(p.problemShape.m() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
-                                                   : AscendC::CacheMode::CACHE_MODE_DISABLE);
-        sa.SetL2CacheHint(p.problemShape.n() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
-                                                   : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        ga.SetL2CacheHint(hints.cacheA ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                       : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        gb.SetL2CacheHint(hints.cacheB ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                       : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        sa.SetL2CacheHint(hints.cacheScaleA ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                            : AscendC::CacheMode::CACHE_MODE_DISABLE);
         sb.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
         auto a = tla::MakeTensor(ga, p.layoutA, Catlass::Arch::PositionGM{});
         auto b = tla::MakeTensor(gb, p.layoutB, Catlass::Arch::PositionGM{});
@@ -335,9 +348,9 @@ public:
             auto bvs = tla::GetTile(bs, tla::MakeCoord(0U, coord.n() * 256), tla::MakeShape(shape.k() / 32, shape.n()));
             auto cv =
                 tla::GetTile(c, tla::MakeCoord(coord.m() * 256, coord.n() * 256), tla::MakeShape(shape.m(), shape.n()));
-            mm(av, bv, cv, shape, avs, bvs);
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
-            if (!replicaWeights && nextJob < totalJobs) {
+            mm.template operator()<false, kBackwardLookahead>(av, bv, cv, shape, avs, bvs);
+            if ((!replicaWeights || allowReplicaPrefetch) && nextJob < totalJobs) {
                 const auto ncoord = scheduler.GetBlockCoord(nextJob);
                 const auto nshape = scheduler.GetActualBlockShape(ncoord);
                 if (nshape.n() == 256U && nshape.k() >= 64U && (nshape.k() % 64U) == 0U) {
@@ -352,6 +365,8 @@ public:
                     mm.PrefetchTile(nav, navs, nbv, nbvs, nshape.m(), nshape.n(), nshape.k());
                 }
             }
+#else
+            mm(av, bv, cv, shape, avs, bvs);
 #endif
             pendJobs[dxSlot][pendCnt[dxSlot]++] = job;
             if (pendCnt[dxSlot] >= dxBatch) {
@@ -371,7 +386,9 @@ public:
     // PrefetchTile AND hides FIX_S publication via 1-tile ping-pong (EVENT_ID6/7).
     template <class Result, class PublishTile>
     __aicore__ inline void RunWeightPublishRangeImpl(const Gemm::Params& p, uint32_t first, bool transposeWeightGrad,
-                                                     bool packedPartial, PublishTile&& publishTile, uint32_t retired)
+                                                     bool packedPartial, PublishTile&& publishTile, uint32_t retired,
+                                                     uint32_t firstSplit = 0xffffffffU,
+                                                     uint32_t lastJob = 0xffffffffU)
     {
         AscendC::GlobalTensor<Data> ga, gb;
         AscendC::GlobalTensor<Scale> sa, sb;
@@ -381,14 +398,16 @@ public:
         sa.SetGlobalBuffer((__gm__ Scale*)(transposeWeightGrad ? p.ptrMxScaleB : p.ptrMxScaleA));
         sb.SetGlobalBuffer((__gm__ Scale*)(transposeWeightGrad ? p.ptrMxScaleA : p.ptrMxScaleB));
         gc.SetGlobalBuffer((__gm__ Result*)p.ptrC);
-        ga.SetL2CacheHint(p.problemShape.n() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
-                                                   : AscendC::CacheMode::CACHE_MODE_DISABLE);
-        gb.SetL2CacheHint(p.problemShape.m() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
-                                                   : AscendC::CacheMode::CACHE_MODE_DISABLE);
-        sa.SetL2CacheHint(p.problemShape.n() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
-                                                   : AscendC::CacheMode::CACHE_MODE_DISABLE);
-        sb.SetL2CacheHint(p.problemShape.m() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
-                                                   : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        const auto hints = MegaMoeTrainW8A8::ComputeGemmL2Hints(
+            p.problemShape.m(), p.problemShape.n(), p.problemShape.k(), true, transposeWeightGrad, false);
+        ga.SetL2CacheHint(hints.cacheA ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                       : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        gb.SetL2CacheHint(hints.cacheB ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                       : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        sa.SetL2CacheHint(hints.cacheScaleA ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                            : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        sb.SetL2CacheHint(hints.cacheScaleB ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                            : AscendC::CacheMode::CACHE_MODE_DISABLE);
         const uint32_t m = p.problemShape.m(), n = p.problemShape.n();
         // Transposing dW swaps the operands. MakeParams gives both the same
         // physical token pitch, which can exceed the logical reduction extent.
@@ -409,52 +428,64 @@ public:
                                                               packedPartial ? 256U : (transposeWeightGrad ? m : n)),
                                  Catlass::Arch::PositionGM{});
         Scheduler scheduler(p.problemShape, Catlass::MatrixCoord{256U, 256U});
-        const uint32_t end = scheduler.GetCoreLoops();
+        const uint32_t coreLoops = scheduler.GetCoreLoops();
+        const uint32_t end = lastJob != 0xffffffffU ? lastJob : (firstSplit < coreLoops ? firstSplit : coreLoops);
         bool hasPend[2] = {false, false};
         uint32_t pendRow[2] = {0U, 0U};
         uint32_t pendCol[2] = {0U, 0U};
+        int32_t pendSplit[2] = {-1, -1};
         uint32_t slot = 0U;
         const auto retireSlot = [&](uint32_t s) __aicore__ {
             if (!hasPend[s]) return;
             AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(s ? EVENT_ID7 : EVENT_ID6);
-            publishTile(pendRow[s], pendCol[s]);
+            if constexpr (std::is_invocable_v<PublishTile&, uint32_t, uint32_t, int32_t>) {
+                publishTile(pendRow[s], pendCol[s], pendSplit[s]);
+            } else {
+                publishTile(pendRow[s], pendCol[s]);
+            }
             hasPend[s] = false;
         };
         const uint32_t step = AscendC::GetBlockNum();
         PendingTiles live{retired};
         for (uint32_t job = live.Next(first, step); job < end;) {
             const uint32_t nextJob = live.Next(job + step, step);
-            const auto origCoord = WeightBlockCoord(p.problemShape, job);
+            const bool split = job >= firstSplit;
+            const uint32_t logical = split ? firstSplit + (job - firstSplit) / 2U : job;
+            const uint32_t splitColOff = split ? ((job - firstSplit) & 1U) * 128U : 0U;
+            const auto origCoord = WeightBlockCoord(p.problemShape, logical);
             auto coord = origCoord;
             auto shape = scheduler.GetActualBlockShape(coord);
             if (transposeWeightGrad) {
                 coord = Catlass::GemmCoord{coord.n(), coord.m(), coord.k()};
                 shape = Catlass::GemmCoord{shape.n(), shape.m(), shape.k()};
             }
+            const uint32_t col = coord.n() * 256U + splitColOff;
+            if (split) shape = Catlass::GemmCoord{shape.m(), 128U, shape.k()};
             auto av = tla::GetTile(a, tla::MakeCoord(coord.m() * 256, 0U), tla::MakeShape(shape.m(), shape.k()));
-            auto bv = tla::GetTile(b, tla::MakeCoord(0U, coord.n() * 256), tla::MakeShape(shape.k(), shape.n()));
+            auto bv = tla::GetTile(b, tla::MakeCoord(0U, col), tla::MakeShape(shape.k(), shape.n()));
             auto avs = tla::GetTile(as, tla::MakeCoord(coord.m() * 256, 0U), tla::MakeShape(shape.m(), shape.k() / 32));
-            auto bvs = tla::GetTile(bs, tla::MakeCoord(0U, coord.n() * 256), tla::MakeShape(shape.k() / 32, shape.n()));
+            auto bvs = tla::GetTile(bs, tla::MakeCoord(0U, col), tla::MakeShape(shape.k() / 32, shape.n()));
             const uint32_t packedCols = (transposeWeightGrad ? m : n) / 256U;
             const uint32_t outRow = packedPartial ? (coord.m() * packedCols + coord.n()) * 256 : coord.m() * 256;
-            const uint32_t outCol = packedPartial ? 0U : coord.n() * 256;
+            const uint32_t outCol = packedPartial ? splitColOff : col;
             auto cv = tla::GetTile(c, tla::MakeCoord(outRow, outCol), tla::MakeShape(shape.m(), shape.n()));
             // Both N halves target the original packed or strided view. The
             // existing FIX_S ticket below publishes only after both stores.
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
             if constexpr (std::is_same_v<Result, float>) {
                 if (UseDualNWeightTile(shape.m(), shape.n(), shape.k())) {
-                    mm.template operator()<true>(av, bv, cv, shape, avs, bvs);
+                    mm.template operator()<true, false>(av, bv, cv, shape, avs, bvs);
                 } else {
-                    mm(av, bv, cv, shape, avs, bvs);
+                    mm.template operator()<false, kBackwardLookahead>(av, bv, cv, shape, avs, bvs);
                 }
-            } else
-#endif
-            {
-                mm(av, bv, cv, shape, avs, bvs);
+            } else {
+                mm.template operator()<false, kBackwardLookahead>(av, bv, cv, shape, avs, bvs);
             }
+#else
+            mm(av, bv, cv, shape, avs, bvs);
+#endif
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
-            if (nextJob < end) {
+            if (nextJob < end && nextJob < firstSplit) {
                 auto ncoord = WeightBlockCoord(p.problemShape, nextJob);
                 auto nshape = scheduler.GetActualBlockShape(ncoord);
                 if (transposeWeightGrad) {
@@ -479,6 +510,7 @@ public:
             // physical tile actually written by FIX to the owner queue.
             pendRow[slot] = coord.m() * 256U;
             pendCol[slot] = coord.n() * 256U;
+            pendSplit[slot] = split ? static_cast<int32_t>(job - firstSplit) : -1;
             hasPend[slot] = true;
             slot ^= 1U;
             retireSlot(slot);
@@ -489,32 +521,35 @@ public:
     }
     template <class PublishTile>
     __aicore__ inline void RunWeightPublishRange(const Gemm::Params& p, uint32_t first, bool transposed, bool fp32,
-                                                 bool packed, PublishTile&& publishTile, uint32_t retired = 0U)
+                                                 bool packed, PublishTile&& publishTile, uint32_t retired = 0U,
+                                                 uint32_t firstSplit = 0xffffffffU, uint32_t lastJob = 0xffffffffU)
     {
         if (fp32) {
             RunWeightPublishRangeImpl<float>(p, first, transposed, packed, static_cast<PublishTile&&>(publishTile),
-                                             retired);
+                                             retired, firstSplit, lastJob);
             return;
         }
         RunWeightPublishRangeImpl<Output>(p, first, transposed, packed, static_cast<PublishTile&&>(publishTile),
-                                          retired);
+                                          retired, firstSplit, lastJob);
     }
     template <class Result>
     __aicore__ __attribute__((noinline)) void RunWeightImpl(const Gemm::Params& p, bool transposed, bool packed,
                                                             uint32_t job, uint32_t lastJob,
-                                                            uint32_t firstSplit = 0xffffffffU)
+                                                            uint32_t firstSplit = 0xffffffffU,
+                                                            uint32_t retired = 0U)
     {
         RunImpl<Result>(p, transposed, packed, job, 0xffffffffU, 0, lastJob, true, false, false,
-                        MxKSegment::Complete, firstSplit);
+                        MxKSegment::Complete, firstSplit, retired);
     }
     __aicore__ inline void RunWeight(const Gemm::Params& p, bool transposed, bool fp32, uint32_t job = 0xffffffffU,
-                                     uint32_t lastJob = 0xffffffffU, uint32_t firstSplit = 0xffffffffU)
+                                     uint32_t lastJob = 0xffffffffU, uint32_t firstSplit = 0xffffffffU,
+                                     uint32_t retired = 0U)
     {
         if (fp32) {
-            RunWeightImpl<float>(p, transposed, false, job, lastJob, firstSplit);
+            RunWeightImpl<float>(p, transposed, false, job, lastJob, firstSplit, retired);
             return;
         }
-        RunWeightImpl<Output>(p, transposed, false, job, lastJob);
+        RunWeightImpl<Output>(p, transposed, false, job, lastJob, 0xffffffffU, retired);
     }
     __aicore__ inline void RunWeightTile(const Gemm::Params& p, uint32_t job, bool transposed, bool fp32, bool packed)
     {
@@ -534,19 +569,19 @@ struct VectorNoGemm {
     __aicore__ inline explicit VectorNoGemm(Catlass::Arch::Resource<Arch>&) {}
     template <class Params>
     __aicore__ inline void PrefetchNext(const Params&, uint32_t, uint32_t = 0xffffffffU, uint32_t = 0,
-                                        bool = false, bool = false, bool = false) {}
+                                        bool = false, bool = false, bool = false, bool = false) {}
     template <bool TransposeWeightGrad = false, class Result = Output, bool PackedPartial = false, class Params>
     __aicore__ inline void Run(const Params&, uint32_t = 0xffffffffU, uint32_t = 0xffffffffU, uint32_t = 0,
                                uint32_t = 0xffffffffU, bool = false, bool = true, bool = false,
                                MxKSegment = MxKSegment::Complete) {}
     template <class WaitReplica, class PublishJob>
     __aicore__ inline void RunDxRange(const Gemm::Params&, uint32_t, uint32_t, bool, WaitReplica&&, PublishJob&&,
-                                      uint32_t = 0U) {}
+                                      uint32_t = 0U, bool = false) {}
     template <class PublishTile>
     __aicore__ inline void RunWeightPublishRange(const Gemm::Params&, uint32_t, bool, bool, bool, PublishTile&&,
-                                                 uint32_t = 0U) {}
+                                                 uint32_t = 0U, uint32_t = 0xffffffffU, uint32_t = 0xffffffffU) {}
     __aicore__ inline void RunWeight(const Gemm::Params&, bool, bool, uint32_t = 0xffffffffU,
-                                     uint32_t = 0xffffffffU, uint32_t = 0xffffffffU) {}
+                                     uint32_t = 0xffffffffU, uint32_t = 0xffffffffU, uint32_t = 0U) {}
     __aicore__ inline void RunWeightTile(const Gemm::Params&, uint32_t, bool, bool, bool) {}
     __aicore__ inline void RunWeightRange(const Gemm::Params&, uint32_t, bool, bool) {}
 };

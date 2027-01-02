@@ -7,9 +7,15 @@
 #include <random>
 #include <vector>
 
+#include "kernels/mega_moe/common/mega_moe_w8a8_backward_params.hpp"
+#include "kernels/mega_moe/common/mega_moe_w8a8_wgrad_schedule.hpp"
 #include "kernels/mega_moe/common/mega_moe_gradient_tiles.hpp"
 #include "kernels/mega_moe/stage/mega_moe_w8a8_early_dx.hpp"
 #include "kernels/mega_moe/stage/mega_moe_w8a8_vector_pipeline.hpp"
+#ifndef MEGA_MOE_HOST_TEST
+#define MEGA_MOE_HOST_TEST
+#endif
+#include "kernels/mega_moe/common/mega_moe_weight_swizzle.hpp"
 
 namespace {
 using namespace MegaMoeTrainW8A8;
@@ -415,6 +421,259 @@ void CheckHandoff()
         }
     }
 }
+
+void CheckSplitDyCapacityPolicy()
+{
+    // bs=8192, topk=6, Case 1: max_seq=8192 uses capacity=56576; max_seq=16384 uses 113152.
+    assert(SplitDyCapacityHint(8192U, 6U, 113152U) == 56576U);
+    assert(SplitDyCapacityHint(16384U, 6U, 113152U) == 113152U);
+
+    TrainParams a{};
+    a.tokens = 8192U;
+    a.topk = 6U;
+    a.hidden = 3584U;
+    a.capacity = 113152U;
+    a.fwdW1Reserved = SplitDyCapacityHint(a.tokens, a.topk, a.capacity);
+    a.backwardTransportFlags = kDisableBalancedSplitDy;
+
+    const uint32_t bound = SplitDyCapacityBound(a, 49152U);
+    assert(bound == 56576U);
+    assert(SplitDyCapacityBound(a, 60000U) == 60160U);
+    assert(ShouldDisableBalancedSplitDy(a, false));
+    assert(!ShouldDisableBalancedSplitDy(a, true));
+
+    // Confirm raw capacity=113152 triggers SplitDyLayout::all whereas bound=56576 matches max_seq=8192.
+    SplitDyLayout rawPlan, boundedPlan, max8kPlan;
+    rawPlan.Plan(113152U, 49152U, 3584U, 12U, 0U, 8192U);
+    boundedPlan.Plan(bound, 49152U, 3584U, 12U, 0U, 8192U);
+    max8kPlan.Plan(56576U, 49152U, 3584U, 12U, 0U, 8192U);
+    assert(rawPlan.all);
+    assert(!boundedPlan.all);
+    assert(boundedPlan.single == max8kPlan.single);
+}
+
+void CheckGemmL2CachePolicy()
+{
+    // Intra-wave >256U L2 reuse applies across all token batch sizes (no 48 MiB cutoff).
+    for (uint32_t k : {1024U, 4096U, 8192U, 16384U}) {
+        const auto dwT = ComputeGemmL2Hints(3584U, 3584U, k, true, true);
+        assert(dwT.cacheA && dwT.cacheB && dwT.cacheScaleA && dwT.cacheScaleB);
+        const auto dwN = ComputeGemmL2Hints(3584U, 3584U, k, true, false);
+        assert(dwN.cacheA && dwN.cacheB && dwN.cacheScaleA && dwN.cacheScaleB);
+        const auto dx = ComputeGemmL2Hints(k, 3584U, 3584U, false, false, true);
+        assert(dx.cacheA && dx.cacheB && dx.cacheScaleA && dx.cacheScaleB);
+    }
+
+    // Up to K=16384 keep full intra-wave L2 allocation on both transposeWeightGrad and !transposeWeightGrad.
+    {
+        constexpr uint32_t k = 16384U;
+        const auto dw1T = ComputeGemmL2Hints(6144U, 7168U, k, true, true);
+        assert(dw1T.cacheA && dw1T.cacheB && dw1T.cacheScaleA && dw1T.cacheScaleB);
+        const auto dw1N = ComputeGemmL2Hints(6144U, 7168U, k, true, false);
+        assert(dw1N.cacheA && dw1N.cacheB && dw1N.cacheScaleA && dw1N.cacheScaleB);
+        const auto dx = ComputeGemmL2Hints(k, 7168U, 6144U, false, false, true);
+        assert(dx.cacheA && dx.cacheB && dx.cacheScaleA && dx.cacheScaleB);
+    }
+
+    // v14 selective streamToL2: when transposeWeightGrad=true and (k >= 24576U && m >= 4096U && n > 2048U),
+    // stream non-reused ga (e.g. Case 1 dW1 n=7168, or n=4096), while preserving n <= 2048 (Case 2 dW2)
+    // and m < 4096 in L2; !transposeWeightGrad always stays cached.
+    for (uint32_t k : {24576U, 32768U}) {
+        const auto dw1T = ComputeGemmL2Hints(6144U, 4096U, k, true, true);
+        assert(!dw1T.cacheA && dw1T.cacheB && !dw1T.cacheScaleA && dw1T.cacheScaleB);
+        const auto dw1C1 = ComputeGemmL2Hints(7168U, 7168U, k, true, true);
+        assert(!dw1C1.cacheA && dw1C1.cacheB && !dw1C1.cacheScaleA && dw1C1.cacheScaleB);
+        const auto dw2C2 = ComputeGemmL2Hints(6144U, 2048U, k, true, true);
+        assert(dw2C2.cacheA && dw2C2.cacheB && dw2C2.cacheScaleA && dw2C2.cacheScaleB);
+        const auto smallM = ComputeGemmL2Hints(3584U, 3584U, k, true, true);
+        assert(smallM.cacheA && smallM.cacheB && smallM.cacheScaleA && smallM.cacheScaleB);
+        const auto dw1N = ComputeGemmL2Hints(6144U, 4096U, k, true, false);
+        assert(dw1N.cacheA && dw1N.cacheB && dw1N.cacheScaleA && dw1N.cacheScaleB);
+        const auto dx = ComputeGemmL2Hints(k, 6144U, 2048U, false, false, true);
+        assert(dx.cacheA && dx.cacheB && dx.cacheScaleA && dx.cacheScaleB);
+    }
+
+    // Single-tile <= 256U dimension disables L2 caching unless cacheScaleB overrides.
+    const auto smallA = ComputeGemmL2Hints(256U, 3584U, 4096U, false, false, false);
+    assert(smallA.cacheA && !smallA.cacheB && smallA.cacheScaleA && !smallA.cacheScaleB);
+    const auto smallB = ComputeGemmL2Hints(3584U, 256U, 4096U, false, false, true);
+    assert(!smallB.cacheA && smallB.cacheB && !smallB.cacheScaleA && smallB.cacheScaleB);
+
+    // Restored v8-r2 intra-wave L2 hints: cacheA = n > 256U, cacheB = m > 256U for all !weightOrder shapes.
+    const auto thinDhp16k = ComputeGemmL2Hints(16384U, 2048U, 6144U, false, false, false);
+    assert(thinDhp16k.cacheA && thinDhp16k.cacheB && thinDhp16k.cacheScaleA && thinDhp16k.cacheScaleB);
+    const auto wideDhp16k = ComputeGemmL2Hints(16384U, 4096U, 6144U, false, false, false);
+    assert(wideDhp16k.cacheA && wideDhp16k.cacheB && wideDhp16k.cacheScaleA && wideDhp16k.cacheScaleB);
+    const auto thinDhp8k = ComputeGemmL2Hints(8192U, 2048U, 6144U, false, false, false);
+    assert(thinDhp8k.cacheA && thinDhp8k.cacheB && thinDhp8k.cacheScaleA && thinDhp8k.cacheScaleB);
+    const auto thinDw16k = ComputeGemmL2Hints(16384U, 2048U, 6144U, true, false, false);
+    assert(thinDw16k.cacheA && thinDw16k.cacheB && thinDw16k.cacheScaleA && thinDw16k.cacheScaleB);
+}
+
+void CheckBackwardGuardrailsAndTopology()
+{
+    assert(BackwardIsSameNode(0U, 7U, 8U));
+    assert(!BackwardIsSameNode(0U, 8U, 8U));
+    assert(BackwardIsSameNode(15U, 8U, 8U));
+    assert(BackwardIsSameNode(0U, 7U, 0U));
+    assert(!BackwardIsSameNode(1U, 2U, 2U));
+
+    assert(CheckBackwardGuardrails(128U, 256U, 1024U, 16384U, 8U, 9472U, 7168U, 3072U,
+                                   4ULL << 30, 64ULL << 30, 32ULL << 30) == BackwardGuardrailStatus::Ok);
+    assert(CheckBackwardGuardrails(0U, 64U, 1024U, 1024U, 6U, 7168U, 3584U, 1792U,
+                                   1ULL << 30, 64ULL << 30) == BackwardGuardrailStatus::InvalidWorld);
+    assert(CheckBackwardGuardrails(256U, 64U, 1024U, 1024U, 6U, 7168U, 3584U, 1792U,
+                                   1ULL << 30, 64ULL << 30) == BackwardGuardrailStatus::InvalidWorld);
+    assert(CheckBackwardGuardrails(128U, 256U, 1024U, 1024U, 8U, 0U, 7168U, 3072U,
+                                   1ULL << 30, 64ULL << 30) == BackwardGuardrailStatus::CapacityOverflow);
+    assert(CheckBackwardGuardrails(128U, 256U, 0U, 1024U, 8U, 9472U, 7168U, 3072U,
+                                   1ULL << 30, 64ULL << 30) == BackwardGuardrailStatus::CapacityOverflow);
+    assert(CheckBackwardGuardrails(128U, 256U, 2048U, 1024U, 8U, 9472U, 7168U, 3072U,
+                                   1ULL << 30, 64ULL << 30) == BackwardGuardrailStatus::CapacityOverflow);
+    assert(CheckBackwardGuardrails(128U, 256U, 16384U, 16384U, 8U, 150784U, 7168U, 3072U,
+                                   70ULL << 30, 64ULL << 30) == BackwardGuardrailStatus::ScratchExceedsHbm);
+    assert(CheckBackwardGuardrails(128U, 256U, 16384U, 16384U, 8U, 150784U, 7168U, 3072U,
+                                   8ULL << 30, 64ULL << 30, 4ULL << 30) == BackwardGuardrailStatus::ScratchExceedsHbm);
+
+    // 8-row dual-axis AR scratch fits inside DpUb after-banks window, and DpUb stays <= 248 KiB.
+    constexpr uint32_t afterBanks = DpUb::alternate + (DpUb::alternate - DpUb::products);
+    assert(afterBanks + (8U * 64U + 8U) * sizeof(float) <= DpUb::maps + DpUb::sendShift);
+    assert(DpUb::end <= 248U * 1024U);
+
+    // CombinePipelined in-place output fit: Case 1 (H=7168, k=6, shared=2) uses hSplits=1; Case 2 uses hSplits=2.
+    constexpr uint32_t kCombineTokenBytes = 124U * 1024U;
+    static_assert(2U * kCombineTokenBytes <= 248U * 1024U);
+    auto combineSplits = [&](uint32_t h, uint32_t k, uint32_t sharedRows) -> uint32_t {
+        if ((uint64_t(k) + sharedRows) * h * sizeof(uint16_t) <= kCombineTokenBytes) return 1U;
+        if ((h % 128U) == 0U && (uint64_t(k) + sharedRows) * (h / 2U) * sizeof(uint16_t) <= kCombineTokenBytes) return 2U;
+        return 0U;
+    };
+    assert(combineSplits(7168U, 6U, 2U) == 1U);
+    assert(combineSplits(7168U, 6U, 1U) == 1U);
+    assert(combineSplits(6144U, 8U, 2U) == 1U);
+    assert(combineSplits(7168U, 8U, 2U) == 2U);
+    assert(combineSplits(7168U, 8U, 1U) == 2U);
+
+    // SharedTokenPitch breaks >=2048-aligned strides when quantizeBackwardTokens=true and preserves pad otherwise.
+    assert(SharedTokenPitch(1024U, true) == 1024U);
+    assert(SharedTokenPitch(8192U, true) == 8448U);
+    assert(SharedTokenPitch(16384U, true) == 16640U);
+    assert(SharedTokenPitch(8192U, false) == 8192U);
+    assert(SharedTokenPitch(16384U, false) == 16384U);
+
+    // CombinePipelined !splitOwner uses all 64 AIVs with full zero-overlap coverage;
+    // splitOwner keeps only the 32 AIV0/logical-fold workers active.
+    for (bool splitOwner : {false, true}) {
+        for (uint32_t tokens : {1U, 63U, 1024U, 4096U}) {
+            for (uint32_t hSplits : {1U, 2U}) {
+                const uint64_t totalTasks = uint64_t(tokens) * hSplits;
+                std::vector<uint32_t> hits(totalTasks, 0U);
+                constexpr uint32_t kBlockNum = 32U;
+                constexpr uint32_t kVCores = 64U;
+                const uint32_t workers = splitOwner ? kBlockNum : kVCores;
+                const uint32_t stride = splitOwner ? kBlockNum : workers;
+                for (uint32_t worker = 0U; worker < workers; ++worker) {
+                    const uint64_t first = splitOwner ? (worker < stride ? worker : totalTasks) : worker;
+                    for (uint64_t task = first; task < totalTasks; task += stride) {
+                        ++hits[task];
+                    }
+                }
+                for (uint64_t task = 0U; task < totalTasks; ++task) {
+                    assert(hits[task] == 1U);
+                }
+            }
+        }
+    }
+
+    // RankFence Phase 2 even-worker distribution covers every remote leader once.
+    for (uint32_t world : {8U, 16U, 64U, 128U}) {
+        for (uint32_t rpn : {2U, 4U, 8U}) {
+            if (rpn > world) continue;
+            const uint32_t numNodes = (world + rpn - 1U) / rpn;
+            for (uint32_t leaderNode = 0U; leaderNode < numNodes; ++leaderNode) {
+                const uint32_t nodeLeader = leaderNode * rpn;
+                std::vector<uint32_t> notified(numNodes, 0U);
+                for (uint32_t vcore = 0U; vcore < 64U; ++vcore) {
+                    if ((vcore & 1U) != 0U) continue;
+                    const uint32_t worker = vcore / 2U;
+                    uint32_t wqeSlot = 0U;
+                    for (uint32_t node = worker; node < numNodes; node += 32U) {
+                        const uint32_t otherLeader = node * rpn;
+                        if (otherLeader == nodeLeader) continue;
+                        ++notified[node];
+                        assert((wqeSlot & 15U) < 16U);
+                        ++wqeSlot;
+                    }
+                }
+                for (uint32_t node = 0U; node < numNodes; ++node) {
+                    assert(notified[node] == (node == leaderNode ? 0U : 1U));
+                }
+            }
+        }
+    }
+
+    // v14 CanBorrowSharedGradient gate: disable only at m >= 16384 when !hasHotExpert && !hasSharedHomes.
+    auto canBorrowShared = [](bool borrowShared, uint32_t m, uint32_t hotExpert, bool hasSharedHomes,
+                              uint32_t job) -> bool {
+        if (!borrowShared || (m >= 16384U && hotExpert == UINT32_MAX && !hasSharedHomes) || job == 3U) {
+            return false;
+        }
+        return true;
+    };
+    assert(canBorrowShared(true, 8192U, UINT32_MAX, false, 0U));
+    assert(!canBorrowShared(true, 16384U, UINT32_MAX, false, 0U));
+    assert(canBorrowShared(true, 16384U, 2U, false, 0U));
+    assert(canBorrowShared(true, 16384U, UINT32_MAX, true, 0U));
+    assert(!canBorrowShared(true, 8192U, 2U, true, 3U));
+}
+
+void CheckSharedDxSwizzleAndMonotonicWait()
+{
+    constexpr uint32_t workers = 32U;
+    for (uint32_t groups : {1U, 3U, 4U, 7U, 17U, 64U}) {
+        for (uint32_t columns : {8U, 14U, 24U, 28U}) {
+            const uint32_t totalDxTiles = groups * columns;
+            const bool swizzleSharedDx = groups >= 4U && columns > 8U;
+            auto dxCoord = [&](uint32_t linearJob, uint32_t& outRow, uint32_t& outCol) {
+                if (swizzleSharedDx) {
+                    const auto c = SwizzleWeightTile(linearJob, groups, columns);
+                    outRow = c.m;
+                    outCol = c.n;
+                } else {
+                    outRow = linearJob / columns;
+                    outCol = linearJob % columns;
+                }
+            };
+            std::vector<uint32_t> hits(totalDxTiles, 0U);
+            for (uint32_t core = 0U; core < workers; ++core) {
+                uint32_t waitedRow = 0U;
+                std::vector<uint8_t> rowAwaited(groups, 0U);
+                for (uint32_t job = core; job < totalDxTiles; job += workers) {
+                    uint32_t row = 0U, col = 0U;
+                    dxCoord(job, row, col);
+                    assert(row < groups && col < columns);
+                    if (row + 1U > waitedRow) {
+                        for (uint32_t r = waitedRow; r <= row; ++r) {
+                            assert(rowAwaited[r] == 0U);
+                            rowAwaited[r] = 1U;
+                        }
+                        waitedRow = row + 1U;
+                    }
+                    assert(rowAwaited[row] == 1U);
+                    ++hits[row * columns + col];
+                    const uint32_t next = job + workers;
+                    if (next < totalDxTiles) {
+                        uint32_t nextRow = 0U, nextCol = 0U;
+                        dxCoord(next, nextRow, nextCol);
+                        const bool readyForPrefetch = nextRow + 1U <= waitedRow;
+                        assert(!readyForPrefetch || rowAwaited[nextRow] == 1U);
+                    }
+                }
+            }
+            for (uint32_t h : hits) assert(h == 1U);
+        }
+    }
+}
 }  // namespace
 
 int main()
@@ -442,5 +701,9 @@ int main()
     CheckTailX();
     CheckOwnerDpPair();
     CheckHandoff();
-    std::cout << "Flex backward alias, lookahead, page and handoff tests passed\n";
+    CheckSplitDyCapacityPolicy();
+    CheckGemmL2CachePolicy();
+    CheckBackwardGuardrailsAndTopology();
+    CheckSharedDxSwizzleAndMonotonicWait();
+    std::cout << "Flex backward alias, lookahead, page, handoff and policy tests passed\n";
 }

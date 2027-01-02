@@ -159,16 +159,17 @@ __aicore__ inline void FusedTrain::RequantizeTokenTiles(uint64_t input, uint64_t
                                          TransDataTo5HDParams{false, false, uint8_t(columns / 16), uint16_t(depth), 1});
             }
             PipeBarrier<PIPE_V>();
+            const bool cacheTokenData = Total() <= 49152U;
             if constexpr (DyPipe) {
                 tokenQuant.QuantizeTileSlot(slot, transposed.ReinterpretCast<bfloat16_t>(),
                     Addr(output + uint64_t(before) * width), Addr(outputScale + uint64_t(before / 32) * width),
-                    columns, depth, TokenPitch(e), uint64_t(feature) * TokenPitch(e) + token, true, true);
+                    columns, depth, TokenPitch(e), uint64_t(feature) * TokenPitch(e) + token, cacheTokenData, true);
                 slot ^= 1U;
                 retireStripe();
             } else {
                 tokenQuant.QuantizeTile(transposed.ReinterpretCast<bfloat16_t>(), Addr(output + uint64_t(before) * width),
                                    Addr(outputScale + uint64_t(before / 32) * width), columns, depth, TokenPitch(e),
-                                   uint64_t(feature) * TokenPitch(e) + token, true);
+                                   uint64_t(feature) * TokenPitch(e) + token, cacheTokenData);
             }
             if (stripes) {
                 const uint32_t count = plan.PublishCount(task);
@@ -203,20 +204,21 @@ __aicore__ inline void FusedTrain::RequantizeToken(uint64_t input, uint64_t inpu
                                                    uint32_t skipTasks, uint32_t taskLimit)
 {
     if (!workers || worker >= workers) return;
-    // Reuse the two 256-feature store banks for complete X experts.
-    // Keep narrow panels for short experts and partial cursor ranges. The
-    // physical offset rotates the extra panels, without changing row pitch.
+    // Reuse the two 256-feature store banks for all FlexBal X experts (including
+    // small <=256-row slots in mv>0 skewed batches), keeping narrow panels only
+    // for partial cursor ranges. Rotate short experts cleanly across all 32 lanes.
     if (!gradient && waitReplay && readyGrad_ && a.flexbalFastPath &&
         width == a.hidden && width % 256U == 0U && workers == kFlexWorkers &&
         expert < a.experts && !skipTasks && taskLimit == UINT32_MAX) {
         const uint32_t bands = width / 256U;
-        if (((Rows(expert) + 127U) / 128U) * bands >= workers) {
-            const uint32_t phase = ((PadBegin(expert) / 128U) * bands) % workers;
-            const uint32_t lane = (worker + workers - phase) % workers;
-            RequantizeTokenTiles<128, 256, true>(input, inputScale, output, outputScale, width,
-                                                 lane, workers, expert, false, true);
-            return;
-        }
+        const uint32_t rows = Rows(expert);
+        if (rows == 0U) return;
+        const uint32_t phase =
+            ((PadBegin(expert) / 128U) * bands + (rows <= 128U ? expert * bands : 0U)) % workers;
+        const uint32_t lane = (worker + workers - phase) % workers;
+        RequantizeTokenTiles<128, 256, true>(input, inputScale, output, outputScale, width,
+                                             lane, workers, expert, false, true);
+        return;
     }
     // Admitted FlexBal dY can feed the wider panel from its current-call
     // feature planes. Other routes use the upstream double-buffered decoder.
@@ -371,15 +373,16 @@ __aicore__ inline void FusedTrain::RequantizeToken(uint64_t input, uint64_t inpu
                                          TransDataTo5HDParams{false, false, uint8_t(columns / 16U), uint16_t(depth), 1});
             }
             PipeBarrier<PIPE_V>();
+            const bool cacheTokenData = Total() <= 49152U;
             if (aggressivePipe) {
                 quant.QuantizeTileSlot(slot, transposed.ReinterpretCast<bfloat16_t>(),
                                        Addr(output + uint64_t(before) * width),
                                        Addr(outputScale + uint64_t(before / 32U) * width), columns, depth, stride,
-                                       uint64_t(feature) * stride + token, true, readyGrad_);
+                                       uint64_t(feature) * stride + token, cacheTokenData, readyGrad_);
             } else {
                 quant.QuantizeTile(transposed.ReinterpretCast<bfloat16_t>(), Addr(output + uint64_t(before) * width),
                                    Addr(outputScale + uint64_t(before / 32U) * width), columns, depth, stride,
-                                   uint64_t(feature) * stride + token, true);
+                                   uint64_t(feature) * stride + token, cacheTokenData);
             }
             if (nextTask < totalTasks && !prefetchedNext) {
                 issueLoad(nextTask, slot ^ 1U);

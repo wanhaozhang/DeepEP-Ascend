@@ -44,8 +44,26 @@ __aicore__ inline uint32_t ForwardUdmaQueueForOwner(const Params& params, uint32
 {
     const auto* tiling = params.tilingData;
     if (params.workspaceInfo.combineRowsReady == nullptr) return owner;
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING_FORWARD) && defined(__DAV_C310_VEC__)
+    if (GetBlockNum() == 32U && aclshmemi_udma_qp_info_fetch()->qp_num == 56U) {
+        return W8A8ForwardTokenUdmaQueue(owner, params.workspaceInfo.trainingRank, tiling->epWorldSize,
+                                         tiling->dispatchRanksPerNode, 32U, tiling->bs);
+    }
+#endif
     return W8A8UdmaQueueForOwner(owner, params.workspaceInfo.trainingRank, tiling->epWorldSize,
                                  tiling->dispatchRanksPerNode, GetBlockNum());
+}
+
+__aicore__ inline uint32_t ForwardWeightUdmaQueue(const Params& params, uint32_t blockNum, uint32_t blockIdx)
+{
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING_FORWARD) && defined(__DAV_C310_VEC__)
+    if (blockNum == 32U && aclshmemi_udma_qp_info_fetch()->qp_num == 56U) {
+        return W8A8ForwardWeightUdmaQueue(blockNum, blockIdx, params.tilingData->bs);
+    }
+#else
+    (void)params;
+#endif
+    return blockNum + blockIdx;
 }
 #endif
 

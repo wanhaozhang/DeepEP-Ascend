@@ -52,16 +52,35 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
     // Submit copies the descriptors to SQ before EVENT_ID3 is reused.
     constexpr uint32_t wqeBase = 136U * 1024U;
     static_assert(wqeBase + MegaMoeUrma::indexedPutBurstRows * 64U <= 140288U);
-    const bool burst16 = rows > 8U && (UsesDxTeam16() || UsesDxTeamBurst());
+    const bool burst16 = rows > 8U;
     const uint32_t wqeRows = burst16 ? MegaMoeUrma::indexedPutBurstRows : 8U;
 #endif
-    // Preload maps in 4 KiB chunks at UB 220 KiB (disjoint from [0,128K) data, 136K wqe, 228K records).
-    const uint32_t mapChunkCap = (4096U / (a.mapStride * 4U)) > 0U ? (4096U / (a.mapStride * 4U)) : 1U;
-    LocalTensor<int32_t> dxMaps{TPosition::VECIN, 220U * 1024U, 1024U};
+    // Widen dxMaps to 32 KiB in [144, 176) KiB UB (disjoint from [0,128K) local
+    // ping-pong, [136K,140.3K) WQE, and [204K,214.5K) ComputeFlexDp sendShift).
+    constexpr uint32_t dxMapsBase = 144U * 1024U;
+    constexpr uint32_t dxMapsBytes = 32U * 1024U;
+#ifdef DEEPEP_MEGAMOE_UDMA
+    static_assert(wqeBase + MegaMoeUrma::indexedPutBurstRows * 64U <= dxMapsBase);
+#endif
+    static_assert(dxMapsBase + dxMapsBytes <= DpUb::maps + DpUb::sendShift);
+    const uint32_t mapChunkCap = (dxMapsBytes / (a.mapStride * 4U)) > 0U ? (dxMapsBytes / (a.mapStride * 4U)) : 1U;
+    LocalTensor<int32_t> dxMaps{TPosition::VECIN, dxMapsBase, dxMapsBytes / 4U};
     GlobalTensor<int32_t> gmMaps;
     gmMaps.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.maps));
     gmMaps.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-    const bool largeBatchPp = (!a.balanceMap || drain) && uint64_t(Total()) * a.hidden <= 160ULL * 1024ULL * 1024ULL;
+    const bool largeBatchPp = !a.balanceMap || drain;
+    bool localPpInited = false;
+    uint32_t localPpSlotBytes = 0U;
+    uint32_t bufSlot = 0U;
+    const auto drainLocalPp = [&]() __aicore__ {
+        if (!localPpInited) return;
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID4);
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID5);
+        MegaMoeImpl::SyncFuncStatic<HardEvent::MTE3_S, EVENT_ID4>();
+        localPpInited = false;
+        localPpSlotBytes = 0U;
+        bufSlot = 0U;
+    };
     for (uint32_t chunkBase = 0U; chunkBase < rows; chunkBase += mapChunkCap) {
         const uint32_t chunkRows = rows - chunkBase < mapChunkCap ? rows - chunkBase : mapChunkCap;
         SyncFunc<HardEvent::S_MTE2>();
@@ -128,19 +147,24 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
                 MegaMoeTrainTimerPassiveScope local(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE, expert, row + gFirst,
                                                     span, traceColumn, 256, 256, 0, traceWidth,
                                                     target == a.rank ? 0x4232 : 0x4233, target);
-                const uint32_t slotBytes = largeBatchPp ? (64U * 1024U) : (32U * 1024U);
+                const bool localOrDrain = (target == a.rank) || drain || !a.balanceMap;
+                const uint32_t slotBytes = (localOrDrain || largeBatchPp) ? (64U * 1024U) : (32U * 1024U);
                 if (columns == a.hidden && rowBytes <= slotBytes && rowBytes % 32U == 0U) {
                     GlobalTensor<uint8_t> gmSrc, gmDst;
                     gmSrc.SetGlobalBuffer(src);
                     gmDst.SetGlobalBuffer(dst);
                     gmSrc.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
                     gmDst.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-                    MegaMoeImpl::SyncFuncStatic<HardEvent::S_MTE2, EVENT_ID4>();
-                    MegaMoeImpl::SyncFuncStatic<HardEvent::V_MTE2, EVENT_ID4>();
-                    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID4);
-                    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID5);
+                    if (localPpInited && localPpSlotBytes != slotBytes) drainLocalPp();
+                    if (!localPpInited) {
+                        MegaMoeImpl::SyncFuncStatic<HardEvent::S_MTE2, EVENT_ID4>();
+                        MegaMoeImpl::SyncFuncStatic<HardEvent::V_MTE2, EVENT_ID4>();
+                        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID4);
+                        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID5);
+                        localPpInited = true;
+                        localPpSlotBytes = slotBytes;
+                    }
                     const uint32_t maxBatch = slotBytes / rowBytes;
-                    uint32_t bufSlot = 0U;
                     for (uint32_t off = 0U; off < span; bufSlot ^= 1U) {
                         const uint32_t batch = span - off < maxBatch ? span - off : maxBatch;
                         const auto ev = bufSlot ? EVENT_ID5 : EVENT_ID4;
@@ -155,10 +179,8 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
                         SetFlag<HardEvent::MTE3_MTE2>(ev);
                         off += batch;
                     }
-                    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID4);
-                    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID5);
-                    MegaMoeImpl::SyncFuncStatic<HardEvent::MTE3_S, EVENT_ID4>();
                 } else {
+                    drainLocalPp();
                     for (uint32_t i = 0U; i < span; ++i)
                         Copy(reinterpret_cast<uint64_t>(dst) + dstSlot(first + i) * rowBytes,
                              reinterpret_cast<uint64_t>(src) + uint64_t(gFirst + i) * rowBytes, sendBytes);
@@ -167,6 +189,7 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
             first = end;
         }
     }
+    drainLocalPp();
 }
 
 __aicore__ inline void FusedTrain::SendTile(uint32_t e, uint32_t localRow, uint32_t col, uint32_t rows, uint32_t cols)
@@ -263,25 +286,58 @@ __aicore__ inline void FusedTrain::SendFlexDpRows(uint32_t rows, LocalTensor<flo
     LocalTensor<int32_t> maps{TPosition::VECIN, DpUb::maps + ubShift, DpUb::batch * 8};
     LocalTensor<bfloat16_t> compact{TPosition::VECOUT, DpUb::compact + ubShift, 32};
     LocalTensor<uint16_t> padded{TPosition::VECOUT, paddedAddr, 128};
+    auto* const peers = reinterpret_cast<__gm__ uint64_t*>(a.peers);
+    const auto routeAt = [&](uint32_t row) __aicore__ -> uint64_t {
+        return uint64_t(maps.GetValue(row * a.mapStride + 1U)) * a.topk + maps.GetValue(row * a.mapStride + 2U);
+    };
     if (!compactReady && MegaMoeFlexTrain::Fp32Topk(a)) {
         LocalTensor<float> paddedFp32{TPosition::VECOUT, paddedAddr, 64};
         WaitFlag<HardEvent::MTE3_S>(dpEv);
-        for (uint32_t row = 0; row < rows; ++row) paddedFp32.SetValue(row * 8U, sums.GetValue(row));
-        SyncFunc<HardEvent::S_MTE3>();
         uint32_t lastRank = 0xffffffffU;
-        uint64_t remoteBase = 0;
-        for (uint32_t row = 0; row < rows; ++row) {
-            const uint32_t rank = maps.GetValue(row * a.mapStride);
+        uint64_t remoteBase = 0ULL;
+        for (uint32_t row = 0U; row < rows;) {
+            const uint32_t rank = static_cast<uint32_t>(maps.GetValue(row * a.mapStride));
+            const uint64_t route0 = routeAt(row);
+            uint32_t count = 1U;
+            while (row + count < rows &&
+                   static_cast<uint32_t>(maps.GetValue((row + count) * a.mapStride)) == rank &&
+                   routeAt(row + count) == route0 + count) {
+                ++count;
+            }
             if (rank != lastRank) {
-                remoteBase = reinterpret_cast<uint64_t>(Peer(rank, 0));
+                remoteBase = ReadGmByPassDCache(peers + rank);
                 lastRank = rank;
             }
-            const uint64_t route =
-                uint64_t(maps.GetValue(row * a.mapStride + 1U)) * a.topk + maps.GetValue(row * a.mapStride + 2U);
-            GlobalTensor<float> target;
-            target.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(remoteBase + peer.dp + route * 4U));
-            target.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-            DataCopyPad(target, paddedFp32[row * 8U], DataCopyExtParams{1, 4, 0, 0, 0});
+            // Pack up to 8 contiguous floats into row's own 32 B slot (8 floats = 32 B),
+            // leaving subsequent non-coalesced rows 32 B aligned.
+            for (uint32_t i = 0U; i < count; ++i) {
+                paddedFp32.SetValue(row * 8U + i, sums.GetValue(row + i));
+            }
+            row += count;
+        }
+        SyncFunc<HardEvent::S_MTE3>();
+        lastRank = 0xffffffffU;
+        remoteBase = 0ULL;
+        for (uint32_t row = 0U; row < rows;) {
+            const uint32_t rank = static_cast<uint32_t>(maps.GetValue(row * a.mapStride));
+            const uint64_t route0 = routeAt(row);
+            uint32_t count = 1U;
+            while (row + count < rows &&
+                   static_cast<uint32_t>(maps.GetValue((row + count) * a.mapStride)) == rank &&
+                   routeAt(row + count) == route0 + count) {
+                ++count;
+            }
+            if (rank != lastRank) {
+                remoteBase = ReadGmByPassDCache(peers + rank);
+                lastRank = rank;
+            }
+            if (remoteBase != 0ULL) {
+                GlobalTensor<float> target;
+                target.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(remoteBase + peer.dp + route0 * 4U));
+                target.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                DataCopyPad(target, paddedFp32[row * 8U], DataCopyExtParams{1, count * 4U, 0, 0, 0});
+            }
+            row += count;
         }
         SetFlag<HardEvent::MTE3_S>(dpEv);
         return;
@@ -293,24 +349,51 @@ __aicore__ inline void FusedTrain::SendFlexDpRows(uint32_t rows, LocalTensor<flo
     }
     auto raw = compact.ReinterpretCast<uint16_t>();
     WaitFlag<HardEvent::MTE3_S>(dpEv);
-    for (uint32_t row = 0; row < rows; ++row) padded.SetValue(row * 16U, raw.GetValue(row));
-    SyncFunc<HardEvent::S_MTE3>();
-
     uint32_t lastRank = 0xffffffffU;
-    uint64_t remoteBase = 0;
-    for (uint32_t row = 0; row < rows; ++row) {
-        const uint32_t rank = maps.GetValue(row * a.mapStride);
+    uint64_t remoteBase = 0ULL;
+    for (uint32_t row = 0U; row < rows;) {
+        const uint32_t rank = static_cast<uint32_t>(maps.GetValue(row * a.mapStride));
+        const uint64_t route0 = routeAt(row);
+        uint32_t count = 1U;
+        while (row + count < rows &&
+               static_cast<uint32_t>(maps.GetValue((row + count) * a.mapStride)) == rank &&
+               routeAt(row + count) == route0 + count) {
+            ++count;
+        }
         if (rank != lastRank) {
-            remoteBase = reinterpret_cast<uint64_t>(Peer(rank, 0));
+            remoteBase = ReadGmByPassDCache(peers + rank);
             lastRank = rank;
         }
-        const uint32_t token = maps.GetValue(row * a.mapStride + 1U);
-        const uint32_t slot = maps.GetValue(row * a.mapStride + 2U);
-        const uint64_t route = uint64_t(token) * a.topk + slot;
-        GlobalTensor<uint16_t> target;
-        target.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(remoteBase + peer.dp + route * 2U));
-        target.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-        DataCopyPad(target, padded[row * 16U], DataCopyExtParams{1, 2, 0, 0, 0});
+        // Up to 8 contiguous BF16 values = 16 B, fitting inside row's own 32 B slot.
+        for (uint32_t i = 0U; i < count; ++i) {
+            padded.SetValue(row * 16U + i, raw.GetValue(row + i));
+        }
+        row += count;
+    }
+    SyncFunc<HardEvent::S_MTE3>();
+
+    lastRank = 0xffffffffU;
+    remoteBase = 0ULL;
+    for (uint32_t row = 0U; row < rows;) {
+        const uint32_t rank = static_cast<uint32_t>(maps.GetValue(row * a.mapStride));
+        const uint64_t route0 = routeAt(row);
+        uint32_t count = 1U;
+        while (row + count < rows &&
+               static_cast<uint32_t>(maps.GetValue((row + count) * a.mapStride)) == rank &&
+               routeAt(row + count) == route0 + count) {
+            ++count;
+        }
+        if (rank != lastRank) {
+            remoteBase = ReadGmByPassDCache(peers + rank);
+            lastRank = rank;
+        }
+        if (remoteBase != 0ULL) {
+            GlobalTensor<uint16_t> target;
+            target.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(remoteBase + peer.dp + route0 * 2U));
+            target.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+            DataCopyPad(target, padded[row * 16U], DataCopyExtParams{1, count * 2U, 0, 0, 0});
+        }
+        row += count;
     }
     SetFlag<HardEvent::MTE3_S>(dpEv);
 }

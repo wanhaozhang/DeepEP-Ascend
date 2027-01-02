@@ -108,7 +108,7 @@ struct WindowLayout {
                                               uint32_t gradElementBytes = 2)
         : counterOffset(Align(uint64_t(world) * 64)),
           epochOffset(counterOffset + uint64_t(kMaxVectorCores) * 64),
-          activeOffset(epochOffset + (replicas ? 64 : 0)),
+          activeOffset(epochOffset + (replicas ? 320 : 0)),
           tileReadyOffset(activeOffset + (replicas ? Align((home + replicas) * sizeof(uint32_t), 64) : 0)),
           inboxReadyOffset(replicas ? Align(tileReadyOffset + uint64_t(home + replicas) * 64 *
                       (GradientTilesPerPlane(2 * ffn, hidden) + GradientTilesPerPlane(hidden, ffn))) : epochOffset),

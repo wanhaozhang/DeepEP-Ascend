@@ -49,18 +49,30 @@ __simd_vf__ inline void ReduceSharedDxToken(__ubuf__ bfloat16_t* dst, __ubuf__ b
     }
 }
 
+DEEPEP_MEGAMOE_FLEX_STAGE
 __aicore__ inline void FusedTrain::CombinePipelined(bool backward, uint32_t worker, uint32_t workers, bool splitOwner)
 {
-    // Fit two complete tokens in the original 240 KiB UB. Each slot holds
-    // [K routed rows][shared dX or Gate + Up][output], all contiguous BF16.
+    // Fit two complete tokens in 248 KiB UB. ReduceSharedDxToken consumes each
+    // 64-col slice into registers before writing dst, allowing dst to overwrite
+    // input[0..tileH) in-place and halve hSplits (e.g. Case 1 H=7168, k=6 -> hSplits=1).
     const bool hasShared = a.shared.f != 0U;
     const bool merged = hasShared && a.shared.mxDy.data;
     const uint32_t sharedRows = hasShared ? (merged ? 1U : 2U) : 0U;
-    constexpr uint32_t kTokenBytes = 120U * 1024U;
+    constexpr uint32_t kTokenBytes = 124U * 1024U;
+    static_assert(2U * kTokenBytes <= 248U * 1024U);
     const uint32_t h = a.hidden;
     const uint32_t k = a.topk;
-    if (backward && k && h && h <= 8192U && h % 64U == 0U &&
-        (uint64_t(k) + sharedRows + 1U) * h * sizeof(bfloat16_t) <= kTokenBytes) {
+    uint32_t hSplits = 0U;
+    if (backward && k && h && h <= 8192U && h % 64U == 0U) {
+        if ((uint64_t(k) + sharedRows) * h * sizeof(bfloat16_t) <= kTokenBytes) {
+            hSplits = 1U;
+        } else if ((h % 128U) == 0U &&
+                   (uint64_t(k) + sharedRows) * (h / 2U) * sizeof(bfloat16_t) <= kTokenBytes) {
+            hSplits = 2U;
+        }
+    }
+    if (hSplits != 0U) {
+        const uint32_t tileH = h / hSplits;
         GlobalTensor<bfloat16_t> source, gate, up, dst;
         source.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(Peer(a.rank, peer.result)));
         if (hasShared) {
@@ -73,56 +85,69 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward, uint32_t work
         }
         dst.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a.output));
         source.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-        SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
-        SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
-        const uint32_t routed = k * h;
-        const uint32_t inputs = routed + sharedRows * h;
-        auto issue = [&](uint32_t slot, uint64_t token) __aicore__ {
+        const uint32_t fullRouted = k * h;
+        const uint32_t routed = k * tileH;
+        const uint32_t inputs = routed + sharedRows * tileH;
+        auto issue = [&](uint32_t slot, uint64_t task) __aicore__ {
+            const uint64_t token = task / hSplits;
+            const uint32_t col = static_cast<uint32_t>(task % hSplits) * tileH;
             const auto id = slot ? EVENT_ID1 : EVENT_ID0;
             LocalTensor<bfloat16_t> input{TPosition::VECIN, slot * kTokenBytes, inputs};
-            WaitFlag<HardEvent::V_MTE2>(id);
-            DataCopy(input, source[token * routed], routed);
+            WaitFlag<HardEvent::MTE3_MTE2>(id);
+            if (hSplits == 1U) {
+                DataCopy(input, source[token * fullRouted], routed);
+            } else {
+                DataCopyPad(
+                    input, source[token * fullRouted + col],
+                    DataCopyExtParams{static_cast<uint16_t>(k), static_cast<uint32_t>(tileH * sizeof(bfloat16_t)),
+                                      static_cast<uint32_t>((h - tileH) * sizeof(bfloat16_t)), 0U, 0U},
+                    DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
+            }
             if (hasShared) {
-                DataCopy(input[routed], gate[token * h], h);
-                if (!merged) DataCopy(input[routed + h], up[token * h], h);
+                DataCopy(input[routed], gate[token * h + col], tileH);
+                if (!merged) DataCopy(input[routed + tileH], up[token * h + col], tileH);
             }
             SetFlag<HardEvent::MTE2_V>(id);
         };
         // A donated second fold can run on either lane. In owner mode the
         // first logical partition alone handles dX. Keep both partitions
         // for CopyTopkGradient, including a late handoff on the same AIV.
-        const uint32_t stride = GetBlockNum();
-        const uint32_t first = splitOwner ? (worker < stride ? worker : a.tokens)
-                                          : ((worker & 1U) ? a.tokens : worker / 2U);
+        const uint64_t totalTasks = uint64_t(a.tokens) * hSplits;
+        const uint32_t stride = splitOwner ? GetBlockNum() : workers;
+        const uint64_t first = splitOwner ? (worker < stride ? worker : totalTasks) : worker;
         uint32_t slot = 0;
-        if (first < a.tokens) issue(0U, first);
-        for (uint64_t token = first; token < a.tokens; token += stride, slot ^= 1U) {
-            if (token + stride < a.tokens) issue(slot ^ 1U, token + stride);
+        if (first < totalTasks) issue(0U, first);
+        for (uint64_t task = first; task < totalTasks; task += stride, slot ^= 1U) {
+            if (task + stride < totalTasks) issue(slot ^ 1U, task + stride);
+            const uint64_t token = task / hSplits;
+            const uint32_t col = static_cast<uint32_t>(task % hSplits) * tileH;
             const auto id = slot ? EVENT_ID1 : EVENT_ID0;
             const uint32_t base = slot * kTokenBytes;
             LocalTensor<bfloat16_t> input{TPosition::VECIN, base, inputs};
-            LocalTensor<bfloat16_t> out{TPosition::VECOUT, base + inputs * 2U, h};
+            LocalTensor<bfloat16_t> out{TPosition::VECOUT, base, tileH};
             WaitFlag<HardEvent::MTE2_V>(id);
             WaitFlag<HardEvent::MTE3_V>(id);
             auto* inPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(input.GetPhyAddr());
             auto* outPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(out.GetPhyAddr());
             if (!hasShared) {
-                __VEC_SCOPE__ { ReduceSharedDxToken<0>(outPtr, inPtr, h, k); }
+                __VEC_SCOPE__ { ReduceSharedDxToken<0>(outPtr, inPtr, tileH, k); }
             } else if (merged) {
-                __VEC_SCOPE__ { ReduceSharedDxToken<1>(outPtr, inPtr, h, k); }
+                __VEC_SCOPE__ { ReduceSharedDxToken<1>(outPtr, inPtr, tileH, k); }
             } else {
-                __VEC_SCOPE__ { ReduceSharedDxToken<2>(outPtr, inPtr, h, k); }
+                __VEC_SCOPE__ { ReduceSharedDxToken<2>(outPtr, inPtr, tileH, k); }
             }
-            SetFlag<HardEvent::V_MTE2>(id);
             SetFlag<HardEvent::V_MTE3>(id);
             WaitFlag<HardEvent::V_MTE3>(id);
-            DataCopy(dst[token * h], out, h);
+            DataCopy(dst[token * h + col], out, tileH);
             SetFlag<HardEvent::MTE3_V>(id);
+            SetFlag<HardEvent::MTE3_MTE2>(id);
         }
-        WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
-        WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
         PipeBarrier<PIPE_ALL>();

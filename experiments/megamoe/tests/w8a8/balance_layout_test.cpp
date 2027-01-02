@@ -22,7 +22,7 @@ int main()
                 constexpr uint64_t h = 8192, f = 4096;
                 const WindowLayout layout = WindowLayout::W8A8(world, h, f, home, replicas);
                 const auto epoch = Align(uint64_t(world) * 64) + 256 * 64;
-                const auto active = epoch + (replicas ? 64 : 0);
+                const auto active = epoch + (replicas ? 320 : 0);
                 const auto tile = active + (replicas ? Align((home + replicas) * 4, 64) : 0);
                 constexpr auto tiles = 2 * f / 128 * (h / 256) + h / 128 * (f / 256);
                 const auto inbox = replicas ? Align(tile + (home + replicas) * 64 * tiles) : epoch;

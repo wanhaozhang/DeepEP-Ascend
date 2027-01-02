@@ -30,6 +30,11 @@ namespace deepep::megamoe {
 int64_t w8a8_backward_buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
                                   bool replay)
 {
+    TORCH_CHECK(world >= 1 && world <= static_cast<int64_t>(MegaMoeBalance::kMaxWorld),
+                "W8A8 backward EP world must be in [1, ", MegaMoeBalance::kMaxWorld, "], got ", world);
+    TORCH_CHECK(tokens > 0 && topk > 0 && tokens <= std::numeric_limits<int64_t>::max() / topk &&
+                    tokens * topk <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max()),
+                "W8A8 backward token-topk capacity overflow");
     // Reuse the forward dimension validation and reserve space for FP32 dP.
     (void)w8a8_training_buffer_size(world, experts, tokens, topk, hidden, false);
     return MegaMoeTrainW8A8::PeerLayout(world, tokens, hidden, topk, experts, 1, replay).total;
@@ -51,16 +56,26 @@ W8A8BackwardPlan::W8A8BackwardPlan(uintptr_t address, int64_t bytes, int64_t max
       ffts_(ffts)
 {
     const int64_t required = w8a8_backward_buffer_size(world, experts, max_tokens, topk, hidden);
+    TORCH_CHECK(world_ >= 1 && world_ <= static_cast<int64_t>(MegaMoeBalance::kMaxWorld),
+                "W8A8BackwardPlan EP world must be in [1, ", MegaMoeBalance::kMaxWorld, "], got ", world_);
     TORCH_CHECK(ranks_per_node == 0 || (ranks_per_node > 0 && ranks_per_node <= world && world % ranks_per_node == 0),
                 "W8A8BackwardPlan ranks_per_node must divide EP");
-    TORCH_CHECK(rank_ < world_ && address && bytes >= required && ffn >= 256 && ffn <= 4096 && ffn % 128 == 0,
+    TORCH_CHECK(rank_ >= 0 && rank_ < world_ && address && bytes >= required && ffn >= 256 && ffn <= 4096 && ffn % 128 == 0,
                 "Invalid W8A8 backward plan");
     CheckTensor(like, 2, "W8A8 input");
     auto* window = reinterpret_cast<void*>(address);
     const auto control = MegaMoeTrainW8A8::PeerLayout(world_, max_tokens_, hidden_, topk_, experts_, 1).xq;
     ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(window, required, 0, control));
-    std::vector<uint64_t> addresses(world_);
-    FillPeerAddresses(addresses.data(), window, world_);
+    std::vector<uint64_t> addresses(world_, 0ULL);
+    for (int64_t peer = 0; peer < world_; ++peer) {
+        void* peerAddr = aclshmem_ptr(window, static_cast<int32_t>(peer));
+        if (peerAddr == nullptr &&
+            MegaMoeTrainW8A8::BackwardIsSameNode(static_cast<uint32_t>(rank_), static_cast<uint32_t>(peer),
+                                                 static_cast<uint32_t>(ranks_per_node_))) {
+            TORCH_CHECK(false, "MegaMoE cannot resolve same-node SHMEM peer ", peer);
+        }
+        addresses[peer] = peerAddr != nullptr ? reinterpret_cast<uint64_t>(peerAddr) : 0ULL;
+    }
     // Order initialization after prior uses of a recycled allocation on the plan's stream.
     peers_ = torch::from_blob(addresses.data(), {world}, torch::kInt64).to(like.device(), torch::kInt64);
     peers_stream_ = c10_npu::getCurrentNPUStream(like.get_device()).unwrap();

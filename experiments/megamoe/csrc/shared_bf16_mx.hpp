@@ -3,6 +3,7 @@
 #include "shared_bf16_launch.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe/common/mega_moe_shared_bf16_args.hpp"
+#include "kernels/mega_moe/common/mega_moe_w8a8_wgrad_schedule.hpp"
 
 namespace deepep::megamoe::shared {
 
@@ -150,6 +151,9 @@ struct W8A8Launch {
             }
             if (backward) {
                 const int64_t pad = (m + 63) / 64 * 64;
+                const int64_t pitch = quantizeBackwardTokens
+                    ? static_cast<int64_t>(MegaMoeTrainW8A8::SharedTokenPitch(static_cast<uint32_t>(pad), true))
+                    : pad;
                 if constexpr (Policy::kNative) {
                     args.useRoutedQuantizedDy = useRoutedQuantizedDy;
                     // Tails, local dY and recompute need both feature-axis operands before dHp.
@@ -162,11 +166,11 @@ struct W8A8Launch {
                 args.mxW1T = args.interleavedDgrad ? operand(h, 2 * f) : operand(2 * h, f);
                 args.mxW2T = operand(f, h);
                 args.quantizeBackwardTokens = quantizeBackwardTokens;
-                args.mxXToken = quantizeBackwardTokens ? quantBuffer(h * pad) : operand(h, pad);
-                args.mxDyToken = quantizeBackwardTokens ? quantBuffer(h * pad) : operand(h, pad);
+                args.mxXToken = quantizeBackwardTokens ? quantBuffer(h * pitch) : operand(h, pad);
+                args.mxDyToken = quantizeBackwardTokens ? quantBuffer(h * pitch) : operand(h, pad);
                 args.mxDz = quantBuffer(2 * m * f);
-                args.mxDzToken = quantBuffer(2 * f * pad);
-                args.mxActivationToken = quantBuffer(f * pad);
+                args.mxDzToken = quantBuffer(2 * f * pitch);
+                args.mxActivationToken = quantBuffer(f * pitch);
             } else {
                 args.mxW2 = forwardWeight(h, f);
                 args.mxActivation = quantBuffer(m * f);

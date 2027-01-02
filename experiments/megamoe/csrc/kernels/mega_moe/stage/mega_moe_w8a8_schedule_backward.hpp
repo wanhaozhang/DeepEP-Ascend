@@ -129,6 +129,7 @@ __aicore__ inline void FusedTrain::WaitWorkers(uint32_t section, uint32_t e, uin
 // The dX lane also finishes dP for early owners. Any pages served by its
 // sister have already retired before the pair's release/acquire. Publish
 // phase 1 without waiting for unrelated owner SUM work.
+DEEPEP_MEGAMOE_FLEX_STAGE
 __aicore__ inline void FusedTrain::FenceReturnedDxDp()
 {
     const uint32_t worker = VCore() / 2, workers = GetBlockNum();
@@ -136,14 +137,121 @@ __aicore__ inline void FusedTrain::FenceReturnedDxDp()
     DataSyncBarrier<MemDsbT::ALL>();
     PublishFlag(DX_DP_RETURNED, 0, worker, 1);
     WaitWorkers(DX_DP_RETURNED, 0, workers);
-    for (uint32_t rank = worker; rank < a.world; rank += workers) {
-        auto* send = reinterpret_cast<__gm__ int32_t*>(Peer(rank, uint64_t(a.world + a.rank) * 64));
-        WriteGmByPassDCache(send, int32_t(a.generation));
+    if (a.ranksPerNode <= 1U || a.world <= a.ranksPerNode) {
+        for (uint32_t rank = worker; rank < a.world; rank += workers) {
+            auto* send = reinterpret_cast<__gm__ int32_t*>(Peer(rank, uint64_t(a.world + a.rank) * 64));
+            WriteGmByPassDCache(send, int32_t(a.generation));
+        }
+        DataSyncBarrier<MemDsbT::ALL>();
+        for (uint32_t rank = 0; rank < a.world; ++rank) {
+            auto* received = reinterpret_cast<__gm__ int32_t*>(Peer(a.rank, uint64_t(a.world + rank) * 64));
+            while (ReadGmByPassDCache(received) < int32_t(a.generation)) {}
+        }
+        DataSyncBarrier<MemDsbT::ALL>();
+        return;
+    }
+
+    // Multi-node 3-phase two-level tree barrier reusing DX_DP_RETURNED's
+    // uint64_t(a.world + sender) * 64 arrival slot band. Sender indices are
+    // strictly disjoint across all three phases:
+    //   Phase 1: non-leader siblings s -> nodeLeader[a.world + s]
+    //   Phase 2: nodeLeader -> otherLeader[a.world + nodeLeader]
+    //   Phase 3: nodeLeader -> sibling s[a.world + nodeLeader]
+    const uint32_t rpn = a.ranksPerNode;
+    const uint32_t node = a.rank / rpn;
+    const uint32_t nodeBase = node * rpn;
+    const uint32_t nodeEnd = nodeBase + rpn < a.world ? nodeBase + rpn : a.world;
+    const uint32_t nodeLeader = nodeBase;
+    const bool isLeader = (a.rank == nodeLeader);
+    const uint64_t mySlotOff = uint64_t(a.world + a.rank) * 64;
+
+    if (!isLeader) {
+        // Phase 1: signal local node leader.
+        if (worker == 0U) {
+            auto* send = reinterpret_cast<__gm__ int32_t*>(Peer(nodeLeader, mySlotOff));
+            WriteGmByPassDCache(send, int32_t(a.generation));
+            DataSyncBarrier<MemDsbT::ALL>();
+        }
+        // Phase 3: wait for local node leader broadcast (1 local poll).
+        auto* received = reinterpret_cast<__gm__ int32_t*>(Peer(a.rank, uint64_t(a.world + nodeLeader) * 64));
+        while (ReadGmByPassDCache(received) < int32_t(a.generation)) {}
+        DataSyncBarrier<MemDsbT::ALL>();
+        return;
+    }
+
+    // Phase 1: node leader gathers all intra-node siblings.
+    for (uint32_t s = nodeBase + 1U + worker; s < nodeEnd; s += workers) {
+        auto* received = reinterpret_cast<__gm__ int32_t*>(Peer(a.rank, uint64_t(a.world + s) * 64));
+        while (ReadGmByPassDCache(received) < int32_t(a.generation)) {}
+    }
+    if (worker == 0U) {
+        // Populate our unused own slot as a 64B-aligned local symmetric source
+        // for any unmapped inter-node UDMA SO put_nbi below.
+        auto* selfSlot = reinterpret_cast<__gm__ int32_t*>(Peer(a.rank, mySlotOff));
+        WriteGmByPassDCache(selfSlot, int32_t(a.generation));
+    }
+    PublishFlag(DX_DP_RETURNED, 0, worker, 2);
+    WaitWorkers(DX_DP_RETURNED, 0, workers, 2);
+
+    // Phase 2: node leader exchanges with all other node leaders only.
+    const uint32_t numNodes = (a.world + rpn - 1U) / rpn;
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+    const uint32_t qp = BackwardUdmaQueue();
+    GM_ADDR symSelfSlot = Peer(a.rank, mySlotOff);
+    LocalTensor<uint8_t> wqe{TPosition::VECIN, 0, 1024};
+    auto* const wqeBase = reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr());
+    uint64_t udmaLo = 0ULL, udmaHi = 0ULL;
+    uint32_t udmaOverflowCount = 0U;
+    uint32_t udmaOverflow[4]{};
+#endif
+    for (uint32_t n = worker; n < numNodes; n += workers) {
+        const uint32_t otherLeader = n * rpn;
+        if (otherLeader == a.rank) continue;
+        if (Peer(otherLeader, 0) != nullptr) {
+            auto* send = reinterpret_cast<__gm__ int32_t*>(Peer(otherLeader, mySlotOff));
+            WriteGmByPassDCache(send, int32_t(a.generation));
+        }
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+        else if (OwnsDxCombine()) {
+            aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, ACLSHMEMX_UDMA_OP_CONFIG_SO>(
+                symSelfSlot, symSelfSlot, wqeBase + (n & 15U) * 64U,
+                uint32_t(sizeof(int32_t)), static_cast<int>(otherLeader), qp, EVENT_ID7);
+            if (otherLeader < 64U) udmaLo |= (1ULL << otherLeader);
+            else if (otherLeader < 128U) udmaHi |= (1ULL << (otherLeader - 64U));
+            else if (udmaOverflowCount < 4U) udmaOverflow[udmaOverflowCount++] = otherLeader;
+        }
+#endif
     }
     DataSyncBarrier<MemDsbT::ALL>();
-    for (uint32_t rank = 0; rank < a.world; ++rank) {
-        auto* received = reinterpret_cast<__gm__ int32_t*>(Peer(a.rank, uint64_t(a.world + rank) * 64));
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+    while (udmaLo != 0ULL) {
+        const uint32_t p = static_cast<uint32_t>(__builtin_ctzll(udmaLo));
+        aclshmemx_udma_qp_quiet(static_cast<int>(p), qp);
+        udmaLo &= udmaLo - 1ULL;
+    }
+    while (udmaHi != 0ULL) {
+        const uint32_t p = 64U + static_cast<uint32_t>(__builtin_ctzll(udmaHi));
+        aclshmemx_udma_qp_quiet(static_cast<int>(p), qp);
+        udmaHi &= udmaHi - 1ULL;
+    }
+    for (uint32_t i = 0U; i < udmaOverflowCount; ++i) {
+        aclshmemx_udma_qp_quiet(static_cast<int>(udmaOverflow[i]), qp);
+    }
+#endif
+    for (uint32_t n = worker; n < numNodes; n += workers) {
+        const uint32_t otherLeader = n * rpn;
+        if (otherLeader == a.rank) continue;
+        auto* received = reinterpret_cast<__gm__ int32_t*>(Peer(a.rank, uint64_t(a.world + otherLeader) * 64));
         while (ReadGmByPassDCache(received) < int32_t(a.generation)) {}
+    }
+    DataSyncBarrier<MemDsbT::ALL>();
+    PublishFlag(DX_DP_RETURNED, 0, worker, 3);
+    WaitWorkers(DX_DP_RETURNED, 0, workers, 3);
+
+    // Phase 3: node leader broadcasts to all intra-node siblings.
+    for (uint32_t s = nodeBase + 1U + worker; s < nodeEnd; s += workers) {
+        auto* send = reinterpret_cast<__gm__ int32_t*>(Peer(s, mySlotOff));
+        WriteGmByPassDCache(send, int32_t(a.generation));
     }
     DataSyncBarrier<MemDsbT::ALL>();
 }
@@ -172,15 +280,24 @@ __aicore__ inline void FusedTrain::WaitReplaySource(uint32_t rank)
     cached |= bit;
 }
 
+__aicore__ inline uint32_t ReplayRowsStrideFor(uint32_t rows, uint32_t vCores)
+{
+    const uint32_t slots = 2U * vCores;
+    const uint32_t groups = (rows + 255U) / 256U;
+    return (slots == 0U || groups <= slots) ? 1U : (groups + slots - 1U) / slots;
+}
+
 __aicore__ inline bool FusedTrain::UsesReplayRowReady(uint32_t expert) const
 {
-    return HasSavedGateUp(SaveMode()) && PeerwiseSourceReady() && (Rows(expert) + 255) / 256 <= 2 * VCores();
+    (void)expert;
+    return HasSavedGateUp(SaveMode()) && PeerwiseSourceReady() && VCores() > 0U;
 }
 
 __aicore__ inline uint64_t FusedTrain::ReplayRowsReadyAddress(uint32_t expert, uint32_t group) const
 {
     // Both counter bands are idle in saved-Gate/Up backward.
-    return FlagAddress(group < VCores() ? G1_SEQUENCE : ACTIVATION_DONE, expert, group % VCores());
+    const uint32_t slot = group / ReplayRowsStrideFor(Rows(expert), VCores());
+    return FlagAddress(slot < VCores() ? G1_SEQUENCE : ACTIVATION_DONE, expert, slot % VCores());
 }
 
 __aicore__ inline void FusedTrain::PublishReplayRows(uint32_t expert, uint32_t first, uint32_t count)
@@ -200,8 +317,16 @@ __aicore__ inline void FusedTrain::PublishReplayRows(uint32_t expert, uint32_t f
 
 __aicore__ inline void FusedTrain::WaitReplayRows(uint32_t expert, uint32_t group, uint32_t count)
 {
+    const uint32_t stride = ReplayRowsStrideFor(Rows(expert), VCores());
+    uint32_t target = count;
+    if (stride > 1U) {
+        const uint32_t span = stride * 256U;
+        const uint32_t slot = group / stride;
+        const uint32_t rem = Rows(expert) - slot * span;
+        target = rem < span ? rem : span;
+    }
     auto* counter = reinterpret_cast<__gm__ int32_t*>(ReplayRowsReadyAddress(expert, group));
-    while (ReadGmByPassDCache(counter) < static_cast<int32_t>(count)) {
+    while (ReadGmByPassDCache(counter) < static_cast<int32_t>(target)) {
         const uint64_t begin = GetSystemCycle();
         while (GetSystemCycle() - begin < 64) {
         }
@@ -212,6 +337,7 @@ __aicore__ inline void FusedTrain::WaitReplayRows(uint32_t expert, uint32_t grou
 // All Vector lanes finish publishing source dY/X and send their usual notifications.
 // Only AIV1 subsequently reads peer payloads. An AIV0 may start local activation
 // immediately after notifying, without participating in the AIV1 completion check.
+DEEPEP_MEGAMOE_FLEX_STAGE
 __aicore__ inline void FusedTrain::SourceFenceForSharedReplay()
 {
     MegaMoeTrainTimerWaitScope wait(timer_, MegaMoeTrainTimer::AIV_SYNC_WAIT);
@@ -239,6 +365,7 @@ __aicore__ inline void FusedTrain::SourceFenceForSharedReplay()
 
 // In saved mode this cache line is free: the expert-complete flag is used only by recompute.
 // A single aligned store publishes the peer-derived visit order to all three stages.
+DEEPEP_MEGAMOE_FLEX_STAGE
 __aicore__ inline void FusedTrain::PrepareWavePlans()
 {
     for (uint32_t e = VCore(); e < a.experts; e += VCores()) {
@@ -495,6 +622,7 @@ __aicore__ inline uint32_t FusedTrain::DispatchTiles(uint32_t firstVisit, uint32
     return precedingTiles;
 }
 
+DEEPEP_MEGAMOE_FLEX_STAGE
 __aicore__ inline void FusedTrain::ReplayBeforeDispatch()
 {
     const uint32_t worker = VCore() / 2, workers = GetBlockNum();
@@ -612,14 +740,20 @@ __aicore__ inline uint32_t FusedTrain::FirstDxDw2Job(uint32_t expert, bool dx) c
     if (!a.balanceMap) return dx ? DxStart(expert) : Dw2Start(expert);
     if (rotateCubeJobs_)
         return dx ? DxStart(expert) : FirstWeightJob200B(expert, false);
+    if (dx && UsesWholeDxRows() && !UsesUdmaDxHalves())
+        return DxStart(expert);
     const uint32_t block = GetBlockIdx();
+    const uint32_t dw2Rem = Dw2Jobs() % 32U;
     if (!a.flexbalFastPath || (MegaMoeTransport::W8A8StageMask(a.udmaStages) && !UsesReplicaSchedule()) ||
-        GetBlockNum() != 32U || Dw2Jobs() % 32U != 24U) {
+        GetBlockNum() != 32U || dw2Rem == 0U) {
         return block;
     }
-    // For this H/F, dW2 has 24 leftover jobs per expert. Offset the dX
-    // assignment and rotate both by expert slot to distribute the remainder.
-    return (block + (expert % 4U) * 8U + (dx ? 8U : 0U)) % 32U;
+    if (dw2Rem == 24U) {
+        // For this H/F, dW2 has 24 leftover jobs per expert. Offset the dX
+        // assignment and rotate both by expert slot to distribute the remainder.
+        return (block + (expert % 4U) * 8U + (dx ? 8U : 0U)) % 32U;
+    }
+    return dx ? block : WeightStartForShape(block, expert, false, dw2Rem);
 }
 
 __aicore__ inline Gemm::Params FusedTrain::MakeOutputParams(bool backward, uint32_t e, uint32_t rows) const
@@ -801,10 +935,12 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(uint32_t e, bool dzChecke
                        !rowFirst && replica_.AllStripesReady(0, e, columns);
     if (guest) DataSyncBarrier<MemDsbT::ALL>();
     if (wholeRows && (!earlyDx || guest) && !rowFirst) {
+        const bool allReady = guest || (replicaWeights && replica_.AllStripesReady(0, e, columns));
+        if (allReady && !guest) DataSyncBarrier<MemDsbT::ALL>();
         // Half-row UDMA and replica weight waits need per-tile publication; 2-slot FIX_S ping-pong hides drain.
-        const uint32_t dxBatch = split || replicaWeights ? 1U : Total() > 8192U ? 8U : 4U;
+        const uint32_t dxBatch = (split || (replicaWeights && !allReady)) ? 1U : (Total() > 8192U ? 8U : 4U);
         cubeGemm->RunDxRange(
-            params, earlyDx ? earlyDx_.next : firstDxJob, dxBatch, replicaWeights && !guest,
+            params, earlyDx ? earlyDx_.next : firstDxJob, dxBatch, replicaWeights && !allReady,
             [&](uint32_t stripes) __aicore__ { replica_.Wait(0, e, stripes); },
             [&](Scheduler& sched, uint32_t job) __aicore__ {
                 const auto coord = sched.GetBlockCoord(job);
@@ -818,14 +954,14 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(uint32_t e, bool dzChecke
                 DataSyncBarrier<MemDsbT::ALL>();
                 AscendC::AtomicAdd(counters + counter, int32_t(1));
                 DataSyncBarrier<MemDsbT::ALL>();
-            }, earlyDx ? earlyDx_.retired : 0U);
+            }, earlyDx ? earlyDx_.retired : 0U, allReady);
         return;
     }
     uint32_t sequence = 0;
     uint32_t pendingJobs[8];
     uint32_t pendCnt = 0;
     // Half-row UDMA and replica weight waits need per-tile publication.
-    const uint32_t dxBatch = split || replicaWeights ? 1U : Total() > 8192U ? 8U : 4U;
+    const uint32_t dxBatch = (split || replicaWeights) ? 1U : (Total() > 8192U ? 8U : 4U);
     const auto flushDx = [&]() __aicore__ {
         if (!pendCnt) return;
         SetFlag<HardEvent::FIX_S>(7);
@@ -1079,6 +1215,32 @@ __aicore__ inline Gemm::Params FusedTrain::MakeDw2Params(uint32_t e, uint32_t k)
                       GradientOutput(e, 1), a.hidden, a.ffn, k, TokenPitch(e));
 }
 
+__aicore__ inline uint32_t SharedHomeCount(const MegaMoeBalance::GradientTiles& gt)
+{
+    uint32_t count = 0U;
+    for (uint32_t i = 0U; i < MegaMoeBalance::kTrainingHomeCapacity / 32U; ++i) {
+        uint32_t w = gt.sharedHomes.bits[i];
+        while (w != 0U) {
+            w &= (w - 1U);
+            ++count;
+        }
+    }
+    return count;
+}
+
+__aicore__ inline uint32_t EarlyDw2NonSharedTail(
+    const TrainParams& a, const MegaMoeBalance::GradientTiles& gt,
+    uint32_t e, uint32_t hotExpert, uint32_t rows, uint32_t jobs, uint32_t workers)
+{
+    if (a.balanceMap && (e >= a.experts / 2U || gt.SharedHome(e))) return 0U;
+    if (!a.balanceMap && e + 1U == a.experts && hotExpert == UINT32_MAX) return 0U;
+    if (e == hotExpert || rows < 4096U || jobs <= workers || !MegaMoeFlexTrain::Fp32WeightGrad(a) ||
+        ((a.hidden | a.ffn) & 255U) != 0U) {
+        return 0U;
+    }
+    return MegaMoeTrainW8A8::StandaloneDw1SplitTail(jobs, workers);
+}
+
 __aicore__ inline bool FusedTrain::CanBorrowDw2(uint32_t visit)
 {
     // The token-axis dY and Hp planes are immutable after every producer publishes.
@@ -1087,7 +1249,9 @@ __aicore__ inline bool FusedTrain::CanBorrowDw2(uint32_t visit)
     const uint32_t workers = GetBlockNum();
     while (dw2DonorVisit_ < visit) {
         const uint32_t donor = BackwardExpert(dw2DonorVisit_);
-        if (dw2Job_ < jobs) {
+        const uint32_t splitStart =
+            jobs - EarlyDw2NonSharedTail(a, gradientTiles_, donor, hotExpert_, Rows(donor), jobs, workers);
+        if (dw2Job_ < splitStart) {
             const auto dz = Dw2DzInputs(donor);
             const uint32_t dependencies = workers + dz.count;
             while (dw2Producers_ < dependencies) {
@@ -1108,7 +1272,11 @@ __aicore__ inline bool FusedTrain::CanBorrowDw2(uint32_t visit)
 
 __aicore__ inline bool FusedTrain::CanBorrowSharedGradient()
 {
-    if (!borrowShared_ || sharedGradientJob_ == MegaMoeSharedBF16::kSharedMxGradientJobs) return false;
+    if (!borrowShared_ ||
+        (a.shared.m >= 16384U && hotExpert_ == UINT32_MAX && !gradientTiles_.sharedHomes.Any()) ||
+        sharedGradientJob_ == MegaMoeSharedBF16::kSharedMxGradientJobs) {
+        return false;
+    }
     // Job 0 reads only token dY and activation. Both dW1 planes need all dZ producers.
     if (sharedGradientJob_ > 1U) return true;  // The first dW1 already acquired both dZ planes.
     const bool dz = sharedGradientJob_ != 0U;
@@ -1194,6 +1362,7 @@ __aicore__ inline void FusedTrain::WaitDhpInput(uint32_t visit, uint32_t row, ui
     }
 }
 
+DEEPEP_MEGAMOE_FLEX_STAGE
 __aicore__ inline void FusedTrain::ComputeDBTiles()
 {
     const uint32_t workers = GetBlockNum();
@@ -1225,7 +1394,8 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
         // non-shared home work so both guest ranks and owner ranks publish their
         // distributed gradient tiles 2-4.5 ms earlier and overlap FP32 Owner SUM
         // across the entire regular-home Recompute/dHp/dX span.
-        if (a.balanceMap && e < a.experts / 2U && !gradientTiles_.SharedHome(e) && visit > 0U &&
+        if (a.balanceMap && (gradientTiles_.sharedHomes.Any() || Begin(a.experts / 2U) < Total()) &&
+            e < a.experts / 2U && !gradientTiles_.SharedHome(e) && visit > 0U &&
             UsesWaveBackwardParams(a)) {
             retirePendingDb();
             const uint32_t dw2Jobs = Dw2Jobs();
@@ -1253,9 +1423,20 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
             }
             // Publish guest/shared-home dW1 before regular home dHp in recompute
             // mode (where recompute hides the dX latency) and in saved mode when
-            // per-expert dW2/dW1 tile count fits within 256/512 tiles so AIV1's
-            // dX combine is not delayed behind large multi-slot dW1 waves.
-            if (readyGrad_ && (streamRecompute || Dw2Jobs() <= 256U)) {
+            // per-expert dW2/dW1 tile count fits within 512/1024 tiles (32 tiles/Cube
+            // on 32 Cubes, matching uint32_t OwnedTileMask / readyDw1_.retired[e]),
+            // while skipping low-fan-in multi-hotspot corr Owners so cold dHp/dX
+            // does not stall behind multiple hot dW1 passes.
+            const uint32_t sharedCount = SharedHomeCount(gradientTiles_);
+            const bool lowFanInCorr =
+                sharedCount >= 2U && gradientTiles_.indexedGuests != UINT32_MAX &&
+                gradientTiles_.indexedGuests <= 4U * sharedCount;
+            const bool earlyDw1Eligible =
+                streamRecompute ||
+                (!lowFanInCorr &&
+                 ((Dw2Jobs() <= 256U || hotExpert_ != UINT32_MAX || sharedCount <= 1U) &&
+                  Dw2Jobs() <= 512U));
+            if (readyGrad_ && earlyDw1Eligible) {
                 for (uint32_t g = 0U; g < a.experts; ++g) {
                     if ((g >= a.experts / 2U || gradientTiles_.SharedHome(g)) && Rows(g) &&
                         !(earlyDw1Done_ & (1U << g))) {
@@ -1299,7 +1480,6 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
                                                         firstCol * 256);
                     for (uint32_t n = firstCol; n < cols; n += workers) {
                         if (replicaWeights) {
-                            retirePendingDb();
                             replica_.Wait(1, e, n + 1);
                         }
                         cubeGemm->Run(params, 0, row / plan.tileM, n, 0xffffffffU, false, false, true);
@@ -1417,9 +1597,263 @@ __aicore__ inline void FusedTrain::PullW1Chunk(uint32_t e, uint32_t stripes)
     }
 }
 
+static constexpr uint32_t kTwoLevelMaxSibs = 8U;
+static constexpr uint32_t kTwoLevelMaxCap = 8U;
+
+struct TwoLevelWeightGroup {
+    uint32_t repRank = 0U;
+    uint32_t repSlot = 0U;
+    uint32_t myIdx = 0U;
+    uint32_t sibCount = 0U;
+};
+
+__aicore__ inline uint64_t TwoLevelW2StageBytes(const TrainParams& a)
+{
+    const uint64_t planeW2 = uint64_t(a.ffn) * a.hidden;
+    return (planeW2 + planeW2 / 32ULL + 255ULL) & ~255ULL;
+}
+
+__aicore__ inline __gm__ uint64_t* TwoLevelFlagBase(
+    const MegaMoeBalance::GradientTiles& gt, uint32_t repRank, uint32_t repSlot)
+{
+    const auto layout = MegaMoeBalance::WindowLayout::W8A8(
+        gt.world, gt.hidden, gt.ffn, gt.home, gt.slots - gt.home);
+    const uint64_t slotOff = uint64_t(repSlot - gt.home) * 2ULL * MegaMoeBalance::kMaxVectorCores * 64ULL;
+    return reinterpret_cast<__gm__ uint64_t*>(gt.regions[repRank] + layout.inboxReadyOffset + slotOff);
+}
+
+__aicore__ inline __gm__ uint64_t* TwoLevelW2ReadyFlag(const MegaMoeBalance::GradientTiles& gt,
+                                                       uint32_t repRank, uint32_t repSlot, uint32_t w)
+{
+    return TwoLevelFlagBase(gt, repRank, repSlot) + (16U + w) * MegaMoeBalance::kEpochLineWords;
+}
+
+__aicore__ inline __gm__ uint64_t* TwoLevelW1ReadyFlag(const MegaMoeBalance::GradientTiles& gt,
+                                                       uint32_t repRank, uint32_t repSlot, uint32_t w)
+{
+    return TwoLevelFlagBase(gt, repRank, repSlot) + (32U + w) * MegaMoeBalance::kEpochLineWords;
+}
+
+__aicore__ inline __gm__ uint64_t* TwoLevelSibDoneFlag(const MegaMoeBalance::GradientTiles& gt,
+                                                       uint32_t repRank, uint32_t repSlot, uint32_t sibIdx)
+{
+    return TwoLevelFlagBase(gt, repRank, repSlot) + sibIdx * MegaMoeBalance::kEpochLineWords;
+}
+
+__aicore__ inline __gm__ uint64_t* TwoLevelActiveFlag(const MegaMoeBalance::GradientTiles& gt,
+                                                      uint32_t repRank, uint32_t repSlot)
+{
+    return TwoLevelFlagBase(gt, repRank, repSlot) + 48U * MegaMoeBalance::kEpochLineWords;
+}
+
+__aicore__ inline bool TwoLevelWeightsGlobalEligible(
+    const TrainParams& a, const MegaMoeBalance::MxReplica& replica,
+    const MegaMoeBalance::GradientTiles& gt, bool splitReplicaWeights, bool replayByExpert,
+    bool readyGrad)
+{
+#if defined(DEEPEP_MEGAMOE_UDMA)
+    if (!readyGrad || !FitsReadyQueue(GetBlockNum(), a.experts, a.hidden, a.ffn)) {
+        return false;
+    }
+    if (!(a.ranksPerNode > 1U && a.world > a.ranksPerNode && gt.fp32 && gt.packedPartials &&
+          gt.tileCount[0] >= 64U && a.balanceMap && gt.regions[a.rank] != nullptr &&
+          replica.desc && !replica.OwnerPush() && replica.desc[MegaMoeBalance::kStagedUdmaPull])) {
+        return false;
+    }
+    if (!splitReplicaWeights || !(MegaMoeFlexTrain::kOnly || a.shared.f != 0U || replayByExpert) ||
+        !(a.udmaStages & MegaMoeTransport::BackwardDispatch) ||
+        !(a.backwardTransportFlags & kOwnerDwGet) ||
+        (a.backwardTransportFlags & kReplicaW1Mte) ||
+        a.world > 128U || (a.hidden % 256U) != 0U || (a.ffn % 256U) != 0U ||
+        a.hidden < 256U || a.ffn < 256U) {
+        return false;
+    }
+    const uint32_t homeS = static_cast<uint32_t>(replica.desc[MegaMoeBalance::kHomeExperts]);
+    const uint32_t physS = static_cast<uint32_t>(replica.desc[MegaMoeBalance::kPhysicalExperts]);
+    if (physS <= homeS || physS - homeS > 32U) return false;
+    const uint32_t maxRowsS = a.hidden > a.ffn ? a.hidden : a.ffn;
+    const uint32_t wqesPerSlotS = 2U * ((maxRowsS + 255U) / 256U);
+    return 2ULL * uint64_t(physS - homeS) * wqesPerSlotS < shm::UDMA_SQ_BASKBLK_CNT / 4U;
+#else
+    (void)a;
+    (void)replica;
+    (void)gt;
+    (void)splitReplicaWeights;
+    (void)replayByExpert;
+    (void)readyGrad;
+    return false;
+#endif
+}
+
+DEEPEP_MEGAMOE_FLEX_STAGE
+__aicore__ inline bool FindTwoLevelWeightGroup(
+    const TrainParams& a, const MegaMoeBalance::MxReplica& replica,
+    const MegaMoeBalance::GradientTiles& gt, uint32_t slot, TwoLevelWeightGroup& out)
+{
+    using namespace MegaMoeBalance;
+    if (!(a.ranksPerNode > 1U && a.world > a.ranksPerNode && gt.fp32 && gt.packedPartials &&
+          gt.tileCount[0] >= 64U && a.balanceMap && gt.regions[a.rank] != nullptr &&
+          replica.desc && !replica.OwnerPush() && replica.desc[kStagedUdmaPull])) {
+        return false;
+    }
+    const uint32_t home = static_cast<uint32_t>(replica.desc[kHomeExperts]);
+    const uint32_t slots = static_cast<uint32_t>(replica.desc[kPhysicalExperts]);
+    if (slot < home || slot >= slots) return false;
+    const int32_t expert = ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(a.balanceMap) +
+                                              uint64_t(a.rank) * slots + slot);
+    if (expert < 0) return false;
+    const uint32_t owner = static_cast<uint32_t>(expert) / home;
+    const uint32_t selfNode = a.rank / a.ranksPerNode;
+    if (owner / a.ranksPerNode == selfNode) return false;
+    const uint32_t nodeBegin = selfNode * a.ranksPerNode;
+    const uint32_t nodeEnd = nodeBegin + a.ranksPerNode < a.world ? nodeBegin + a.ranksPerNode : a.world;
+    uint32_t count = 0U;
+    uint32_t repRank = 0U, repSlot = 0U, myIdx = 0U;
+    for (uint32_t p = nodeBegin; p < nodeEnd; ++p) {
+        for (uint32_t ps = home; ps < slots; ++ps) {
+            if (ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(a.balanceMap) +
+                                   uint64_t(p) * slots + ps) != expert) {
+                continue;
+            }
+            if (count == 0U) {
+                repRank = p;
+                repSlot = ps;
+            }
+            if (p == a.rank && ps == slot) myIdx = count;
+            ++count;
+            if (count > kTwoLevelMaxSibs) return false;
+        }
+    }
+    if (count < 4U) return false;
+    out = {repRank, repSlot, myIdx, count};
+    return true;
+}
+
+DEEPEP_MEGAMOE_FLEX_STAGE
+__aicore__ inline bool TwoLevelWeightSibsReady(
+    const TrainParams& a, const MegaMoeBalance::MxReplica& replica,
+    const MegaMoeBalance::GradientTiles& gt, uint32_t slot)
+{
+    if (ReadGmByPassDCache(TwoLevelActiveFlag(gt, a.rank, slot)) != a.balanceEpoch) return true;
+    TwoLevelWeightGroup grp{};
+    if (!FindTwoLevelWeightGroup(a, replica, gt, slot, grp) || grp.myIdx != 0U) return true;
+    for (uint32_t s = 0U; s < grp.sibCount; ++s) {
+        if (ReadGmByPassDCache(TwoLevelSibDoneFlag(gt, a.rank, slot, s)) != a.balanceEpoch) return false;
+    }
+    return true;
+}
+
+__aicore__ inline void WaitTwoLevelWeightSibs(
+    const TrainParams& a, const MegaMoeBalance::MxReplica& replica,
+    const MegaMoeBalance::GradientTiles& gt, uint32_t slot)
+{
+    if (ReadGmByPassDCache(TwoLevelActiveFlag(gt, a.rank, slot)) != a.balanceEpoch) return;
+    TwoLevelWeightGroup grp{};
+    if (!FindTwoLevelWeightGroup(a, replica, gt, slot, grp) || grp.myIdx != 0U) return;
+    for (uint32_t s = 0U; s < grp.sibCount; ++s) {
+        while (ReadGmByPassDCache(TwoLevelSibDoneFlag(gt, a.rank, slot, s)) != a.balanceEpoch) {
+            const uint64_t t0 = GetSystemCycle();
+            while (GetSystemCycle() - t0 < 64ULL) {}
+        }
+    }
+    DataSyncBarrier<MemDsbT::ALL>();
+}
+
+#if defined(__DAV_C310_VEC__)
+DEEPEP_MEGAMOE_FLEX_STAGE
+__aicore__ inline void CopyTwoLevelWeightSlice(
+    const TrainParams& a, const MegaMoeBalance::MxReplica& replica,
+    const MegaMoeBalance::GradientTiles& gt, uint32_t matrix, uint32_t slot,
+    const TwoLevelWeightGroup& grp, uint32_t worker, uint32_t workers)
+{
+    const uint32_t depth = matrix ? a.hidden : 2U * a.ffn;
+    const uint32_t rows = matrix ? a.ffn : a.hidden;
+    const uint64_t plane = uint64_t(rows) * depth;
+    const uint64_t stageOff = matrix ? 0ULL : TwoLevelW2StageBytes(a);
+    GM_ADDR srcBase = gt.Partial(grp.repRank, grp.repSlot, 0U) + stageOff;
+    GM_ADDR dstBaseData = reinterpret_cast<GM_ADDR>(matrix ? a.w2b : a.w1b);
+    GM_ADDR dstBaseScale = reinterpret_cast<GM_ADDR>(matrix ? a.s2b : a.s1b);
+    const uint64_t dstOffset = uint64_t(slot - replica.weightSlotBase) * plane;
+    constexpr bool localSource = false;  // UDMA GET into gt.Partial bypasses L2 cache.
+    const int32_t readyStripes = static_cast<int32_t>(rows / 256U);
+    constexpr uint32_t kScratch = 64U * 1024U;
+    replica.Move(dstBaseData + dstOffset, srcBase, static_cast<uint32_t>(plane), 1024U,
+                 worker, workers, localSource, kScratch);
+    replica.Move(dstBaseScale + dstOffset / 32U, srcBase + plane, static_cast<uint32_t>(plane / 32U), 1024U,
+                 worker, workers, localSource, kScratch);
+    SyncFunc<HardEvent::MTE3_S>();
+    DataSyncBarrier<MemDsbT::ALL>();
+    for (uint32_t line = worker; line < GetBlockNum(); line += workers) {
+        WriteGmByPassDCache(replica.Line(matrix, slot, line), readyStripes);
+    }
+    DataSyncBarrier<MemDsbT::ALL>();
+}
+#endif
+
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+DEEPEP_MEGAMOE_FLEX_STAGE
+__aicore__ inline void RetireTwoLevelWeightGet(
+    const TrainParams& a, const MegaMoeBalance::MxReplica& replica,
+    const MegaMoeBalance::GradientTiles& gt, MegaMoeTrainTimerDevice* timer,
+    uint32_t matrix, uint32_t repMask, uint32_t weightWorkers, uint32_t cap);
+
+DEEPEP_MEGAMOE_FLEX_STAGE
+__aicore__ inline void FinishTwoLevelWeightCopy(
+    const TrainParams& a, const MegaMoeBalance::MxReplica& replica,
+    const MegaMoeBalance::GradientTiles& gt, uint32_t matrix, uint32_t allMask,
+    uint32_t cap, uint32_t worker, uint32_t workers);
+
+DEEPEP_MEGAMOE_FLEX_STAGE
+__aicore__ inline void RetireBackwardReplicaGetImpl(
+    const TrainParams& a, const MegaMoeBalance::MxReplica& replica,
+    MegaMoeTrainTimerDevice* timer, uint32_t w1MteSlots,
+    uint32_t matrix, uint32_t weightWorkers,
+    uint64_t& peerMaskLo, uint64_t& peerMaskHi,
+    bool chainW1, uint64_t& chainedW1Lo, uint64_t& chainedW1Hi,
+    uint64_t& w1PeersLo, uint64_t& w1PeersHi,
+    uint32_t skipSlotsMask);
+#endif
+
+__aicore__ inline uint32_t Aiv0OverlapReplayWorkers(
+    const TrainParams& a, const MegaMoeBalance::GradientTiles& gt,
+    bool replayByExpert, bool savedGateUp, bool peerReady, bool waveParams,
+    bool replicaSched, bool dispatchBf16, bool usesUdma, uint32_t workers)
+{
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+    if (!replayByExpert || !savedGateUp || !peerReady || !waveParams || dispatchBf16 ||
+        !usesUdma || !a.replaySourceX || a.experts == 0U || workers == 0U) {
+        return 0U;
+    }
+    if (replicaSched &&
+        (!(a.backwardTransportFlags & kReplicaW1Mte) || (a.backwardTransportFlags & kOwnerDwGet))) {
+        return 0U;
+    }
+    if (a.balanceMap && gt.sharedHomes.Any()) return 0U;
+    if (!(a.udmaStages & MegaMoeTransport::BackwardRedispatch)) return 0U;
+    const uint32_t totalQps = aclshmemi_udma_qp_info_fetch()->qp_num;
+    if (totalQps <= workers) return 0U;
+    const uint32_t avail = totalQps - workers;
+    return avail < workers ? avail : workers;
+#else
+    (void)a;
+    (void)gt;
+    (void)replayByExpert;
+    (void)savedGateUp;
+    (void)peerReady;
+    (void)waveParams;
+    (void)replicaSched;
+    (void)dispatchBf16;
+    (void)usesUdma;
+    (void)workers;
+    return 0U;
+#endif
+}
+
+DEEPEP_MEGAMOE_FLEX_STAGE
 __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert, uint32_t& combineSequence,
                                                         bool replayPerExpert, MegaMoeBalance::GradientTiles::OwnerDrain* earlyDrain,
-                                                        bool ownerDp)
+                                                        bool ownerDp, MegaMoeBalance::PreReducePlan* preReduce,
+                                                        MegaMoeBalance::TsRsgPlan* tsRsg)
 {
     static_assert(WavePlan::tileM == kEarlyDxRow);
     const bool prepareDyOnReplayLane = UsesReplicaSchedule() && (!UsesWholeDxRows() || UsesBackwardUdma());
@@ -1443,12 +1877,17 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
     uint32_t deferredX = UINT32_MAX;
     const auto xReady = [&](uint32_t expert) __aicore__ {
         const uint32_t rows = Rows(expert);
-        for (uint32_t row = 0; row < rows; row += 256U) {
+        const uint32_t step = 256U * ReplayRowsStrideFor(rows, VCores());
+        for (uint32_t row = 0; row < rows; row += step) {
             auto* count = reinterpret_cast<__gm__ int32_t*>(ReplayRowsReadyAddress(expert, row / 256U));
-            if (ReadGmByPassDCache(count) < int32_t(rows - row < 256U ? rows - row : 256U)) return false;
+            if (ReadGmByPassDCache(count) < int32_t(rows - row < step ? rows - row : step)) return false;
         }
+        DataSyncBarrier<MemDsbT::ALL>();
         return true;
     };
+    const bool aiv0OverlapReplay = Aiv0OverlapReplayWorkers(
+        a, gradientTiles_, replayPerExpert, HasSavedGateUp(SaveMode()), PeerwiseSourceReady(),
+        UsesWaveBackwardParams(a), UsesReplicaSchedule(), DispatchBf16(), UsesBackwardUdma(), workers) > 0U;
     const bool replayInConsume = replayPerExpert && HasSavedGateUp(SaveMode());
 #ifdef DEEPEP_MEGAMOE_UDMA
     const bool primeExpert =
@@ -1476,25 +1915,35 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
         released = true;
     };
     uint32_t gradFirstBegin = homes;
+    uint64_t earlyDrainReadyMask_[2] = {0ULL, 0ULL};
     const auto tryStartEarlyDrain = [&]() __aicore__ {
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
-        if (!earlyDrain || bwdW1Pending_ || earlyDrain->started) return;
+        if (!earlyDrain || bwdW1Pending_ || twoLevelRepW1Pending_ || twoLevelSibW1Pending_ || earlyDrain->started) return;
         auto& live = *earlyDrain;
         bool published = gradientTiles_.Epoch() == a.balanceEpoch;
-        for (uint32_t p = 0; p < a.world && published; ++p) {
-            if (p == a.rank) continue;
-            auto* signal = reinterpret_cast<__gm__ int32_t*>(Peer(a.rank, uint64_t(p) * 64));
-            if (ReadGmByPassDCache(signal) != int32_t(a.generation) ||
-                ReadGmByPassDCache(reinterpret_cast<__gm__ uint64_t*>(
-                    gradientTiles_.regions[p] + gradientTiles_.epochOffset)) != a.balanceEpoch) {
-                published = false;
+        if (published) {
+            // Every peer writes epochOffset and Active() before MegaMoeSharedBF16::Fence()
+            // and SourceFenceForSharedReplay()/RankFence(0) send signal[p] = a.generation.
+            // Observing signal[p] == a.generation strictly proves publication without
+            // issuing remote cross-node reads of regions[p] + epochOffset.
+            for (uint32_t p = 0; p < a.world; ++p) {
+                if (p == a.rank) continue;
+                if (p < 128U && (earlyDrainReadyMask_[p >> 6U] & (1ULL << (p & 63U)))) continue;
+                auto* signal = reinterpret_cast<__gm__ int32_t*>(Peer(a.rank, uint64_t(p) * 64));
+                if (ReadGmByPassDCache(signal) != int32_t(a.generation)) {
+                    published = false;
+                    break;
+                }
+                if (p < 128U) earlyDrainReadyMask_[p >> 6U] |= (1ULL << (p & 63U));
             }
         }
         if (!published) return;
         DataSyncBarrier<MemDsbT::ALL>();
         gradientTiles_.StartDrain(live, worker, workers, Addr(a.dw1), Addr(a.dw2), true);
         if (a.backwardTransportFlags & kOwnerGetMask) {
-            gradientTiles_.BindUdma(Addr(a.ownerDwScratch), worker, workers, kOwnerGetLanes);
+            gradientTiles_.BindUdma(Addr(a.ownerDwScratch), worker, workers,
+                                    MegaMoeBalance::GradientTiles::kOwnerWeightLanes, false,
+                                    MegaMoeBalance::GradientTiles::kOwnerScratchTotalTiles);
         }
         if (ownerDp && (a.backwardTransportFlags & kGradFirst) && hasCachedOffsets_) {
             gradFirstBegin = OwnerGradTail::First(homes, cachedOffsets_, gradientTiles_.sharedHomes.bits[0],
@@ -1504,7 +1953,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
     };
     const auto tryDpPage = [&](uint32_t current) __aicore__ {
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
-        if (bwdW1Pending_) return;
+        if (bwdW1Pending_ || twoLevelRepW1Pending_ || twoLevelSibW1Pending_) return;
 #endif
         const uint32_t first = flexDpPages_.Candidate(Begin(a.experts / 2U), Total());
         if (first == UINT32_MAX) return;
@@ -1548,11 +1997,137 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
         PipeBarrier<PIPE_ALL>();
         flexDpPages_.Commit(first);
     };
+    const auto retireTwoLevelW1Get = [&]() __aicore__ {
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+        if (sub == 0U && twoLevelRepW1Pending_) {
+            RetireTwoLevelWeightGet(a, replica_, gradientTiles_, timer_, 0U,
+                                    twoLevelWeightRepMask_, bwdReplicaWeightWorkers_, twoLevelWeightCap_);
+            twoLevelRepW1Pending_ = false;
+        }
+#endif
+    };
+    uint32_t twoLevelSibW1Mask = (twoLevelWeightsActive_ && twoLevelSibW1Pending_) ? twoLevelWeightAllMask_ : 0U;
+    const auto finishTwoLevelW1Slot = [&](uint32_t slotBit) __aicore__ {
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+        if (sub != 0U) return;
+        retireTwoLevelW1Get();
+        if (!twoLevelWeightsActive_ || !twoLevelSibW1Pending_) return;
+        const uint32_t todo = twoLevelSibW1Mask & slotBit;
+        if (!todo) return;
+        PipeBarrier<PIPE_ALL>();
+        FinishTwoLevelWeightCopy(a, replica_, gradientTiles_, 0U,
+                                 todo, twoLevelWeightCap_, worker, workers);
+        twoLevelSibW1Mask &= ~todo;
+        if (!twoLevelSibW1Mask) twoLevelSibW1Pending_ = false;
+        PipeBarrier<PIPE_ALL>();
+#else
+        (void)slotBit;
+#endif
+    };
+    const auto finishTwoLevelW1 = [&]() __aicore__ {
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+        if (sub != 0U) return;
+        retireTwoLevelW1Get();
+        if (twoLevelWeightsActive_ && twoLevelSibW1Pending_) {
+            if (twoLevelSibW1Mask) {
+                PipeBarrier<PIPE_ALL>();
+                FinishTwoLevelWeightCopy(a, replica_, gradientTiles_, 0U,
+                                         twoLevelSibW1Mask, twoLevelWeightCap_, worker, workers);
+                twoLevelSibW1Mask = 0U;
+                PipeBarrier<PIPE_ALL>();
+            }
+            twoLevelSibW1Pending_ = false;
+        }
+#endif
+    };
+    const auto retireBwdW1 = [&]() __aicore__ {
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+        if (sub == 0U && bwdW1Pending_) {
+            RetireBackwardReplicaGetImpl(a, replica_, timer_, w1MteSlots_,
+                                         0U, bwdReplicaWeightWorkers_, bwdW1PeersLo_, bwdW1PeersHi_,
+                                         false, bwdW1PeersLo_, bwdW1PeersHi_, bwdW1PeersLo_, bwdW1PeersHi_,
+                                         twoLevelWeightAllMask_);
+            bwdW1Pending_ = false;
+        }
+#endif
+    };
+    const auto tryPreReduce = [&](uint32_t maxTiles) __aicore__ {
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+        if (!preReduce || sub != 0U) return;
+        const bool w1Live = bwdW1Pending_ || twoLevelRepW1Pending_ || twoLevelSibW1Pending_;
+        if (w1Live && preReduce->collected && preReduce->nextMatrix == 0U) return;
+        if (!preReduce->collected) {
+            const uint32_t rpn = gradientTiles_.preReduceNodeRanks;
+            const uint32_t nodeBegin = (a.rank / rpn) * rpn;
+            const uint32_t nodeEnd = nodeBegin + rpn < a.world ? nodeBegin + rpn : a.world;
+            bool ready = gradientTiles_.Epoch() == a.balanceEpoch;
+            for (uint32_t p = nodeBegin; ready && p < nodeEnd; ++p) {
+                if (p == a.rank) continue;
+                if (p < 128U && (earlyDrainReadyMask_[p >> 6U] & (1ULL << (p & 63U)))) continue;
+                auto* signal = reinterpret_cast<__gm__ int32_t*>(Peer(a.rank, uint64_t(p) * 64));
+                if (ReadGmByPassDCache(signal) != int32_t(a.generation)) ready = false;
+                else if (p < 128U) earlyDrainReadyMask_[p >> 6U] |= (1ULL << (p & 63U));
+            }
+            if (!ready) return;
+            DataSyncBarrier<MemDsbT::ALL>();
+            gradientTiles_.CollectPreReduce(*preReduce);
+        }
+        if (preReduce->pending) {
+            PipeBarrier<PIPE_ALL>();
+            gradientTiles_.DrainPreReduce(*preReduce, worker, workers, /*wait=*/false, maxTiles,
+                                          /*dw2Only=*/w1Live);
+            PipeBarrier<PIPE_ALL>();
+        }
+#else
+        (void)maxTiles;
+#endif
+    };
+    const auto tryTsRsg = [&](uint32_t maxTiles) __aicore__ {
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+        if (!tsRsg || sub != 0U || bwdW1Pending_ || twoLevelRepW1Pending_ || twoLevelSibW1Pending_) return;
+        if (earlyDrain && earlyDrain->issuedMask) return;
+        if (!tsRsg->collected) {
+            bool ready = gradientTiles_.Epoch() == a.balanceEpoch;
+            for (uint32_t p = 0U; ready && p < a.world; ++p) {
+                if (p == a.rank) continue;
+                if (p < 128U && (earlyDrainReadyMask_[p >> 6U] & (1ULL << (p & 63U)))) continue;
+                auto* signal = reinterpret_cast<__gm__ int32_t*>(Peer(a.rank, uint64_t(p) * 64));
+                if (ReadGmByPassDCache(signal) != int32_t(a.generation)) ready = false;
+                else if (p < 128U) earlyDrainReadyMask_[p >> 6U] |= (1ULL << (p & 63U));
+            }
+            if (!ready) return;
+            DataSyncBarrier<MemDsbT::ALL>();
+            gradientTiles_.CollectTsRsg(*tsRsg);
+            if (!tsRsg->pending) gradientTiles_.CompleteTsRsgHandoff(*tsRsg);
+        }
+        if (tsRsg->pending) {
+            if (a.backwardTransportFlags & kOwnerGetMask) {
+                gradientTiles_.BindUdma(Addr(a.ownerDwScratch), worker, workers,
+                                        MegaMoeBalance::GradientTiles::kOwnerWeightLanes, true,
+                                        MegaMoeBalance::GradientTiles::kOwnerScratchTotalTiles);
+            }
+            PipeBarrier<PIPE_ALL>();
+            gradientTiles_.DrainTsRsg(*tsRsg, worker, workers, /*wait=*/false, maxTiles);
+            PipeBarrier<PIPE_ALL>();
+        }
+#else
+        (void)maxTiles;
+#endif
+    };
+    // If this rank has no non-empty replica slots (firstBackwardExpert_ == 0),
+    // retire and copy W1_T immediately before processing home experts so siblings
+    // on the same node never stall behind home-expert SwiGLU loops.
+    if (sub == 0U && a.balanceMap && firstBackwardExpert_ < homes) {
+        retireBwdW1();
+        finishTwoLevelW1();
+    }
+    const bool hasReplicaPhase = (a.balanceMap && firstBackwardExpert_ >= homes && a.experts > homes);
     for (uint32_t visit = 0; visit < a.experts; ++visit) {
         const uint32_t e = BackwardExpert(visit);
         const uint32_t m = Rows(e);
         if (e == freeze) releasePages();
         if (retireEmptyWithoutWait && m == 0) {
+            if (sub == 0U && visit == 0U) retireTwoLevelW1Get();
             {
                 MegaMoeTrainTimerPassiveScope retire(timer_, MegaMoeTrainTimer::AIV_BW_DISPATCH, e, 0, 1,
                                                      UINT32_MAX, 0, 0, 0, 0, 0x2065);
@@ -1565,6 +2140,11 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                     if (replayInConsume) PublishFlag(REPLAY_READY, 0, worker, visit + 1);
                     PublishFlag(D_WGRAD_READY, e, worker, 1);
                 }
+            }
+            if (sub == 0U && replica_.IsReplicaSlot(e)) finishTwoLevelW1Slot(1U << (e - homes));
+            if (sub == 0U && hasReplicaPhase && visit + 1U == a.experts - homes) {
+                retireBwdW1();
+                finishTwoLevelW1();
             }
             if (OwnsDxCombine() && !(protectGet && prefetched.pending))
                 SendNextDx(combineExpert, combineSequence, false);
@@ -1580,8 +2160,9 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
         bool preparedD = false;
         ReplayWindow window = prefetched;
         prefetched = {};
+        const bool replayThisVisit = replayInConsume && !(aiv0OverlapReplay && visit == 0U);
 #ifdef DEEPEP_MEGAMOE_UDMA
-        const bool early = primeExpert && m;
+        const bool early = primeExpert && replayThisVisit && m;
 #else
         constexpr bool early = false;
 #endif
@@ -1619,7 +2200,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
             publishReplay(visit, e, m);
         }
         uint32_t nextVisit = visit + 1U;
-        if (flexGrad && early) {
+        if (flexGrad && (early || (aiv0OverlapReplay && primeExpert && visit == 0U))) {
             while (nextVisit < a.experts && !Rows(BackwardExpert(nextVisit))) ++nextVisit;
         }
 #endif
@@ -1641,21 +2222,50 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                 PullW1Chunk(e, 1U);
             if (flexGrad && !window.pending && !prefetched.pending &&
                 ReadGmByPassDCache(db) < static_cast<int32_t>(sequence)) {
+                if (!sub && twoLevelRepW1Pending_ && visit == 0U && replica_.IsReplicaSlot(e)) {
+                    retireTwoLevelW1Get();
+                }
                 if (!sub && deferredX != UINT32_MAX && xReady(deferredX)) {
                     PipeBarrier<PIPE_ALL>();
                     PrepareXExpert(deferredX, false);
                     deferredX = UINT32_MAX;
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
-                } else if (!sub && earlyDrain && !bwdW1Pending_ && e < homes &&
-                           !gradientTiles_.SharedHome(e) && !OwnerGradTail::Protect(homes, e, gradFirstBegin)) {
-                    tryStartEarlyDrain();
-                    if (earlyDrain->started && earlyDrain->pending) {
-                        while (earlyDrain->pending && ReadGmByPassDCache(db) < static_cast<int32_t>(sequence)) {
-                            PipeBarrier<PIPE_ALL>();
-                            if (!gradientTiles_.DrainReady<true>(*earlyDrain, workers, false, timer_, nullptr, 2U))
-                                break;
+                } else if (!sub && preReduce &&
+                           (!preReduce->collected ||
+                            (preReduce->pending &&
+                             (preReduce->nextMatrix == 1U ||
+                              (!bwdW1Pending_ && !twoLevelRepW1Pending_ && !twoLevelSibW1Pending_))))) {
+                    tryPreReduce(2U);
+                    if (!bwdW1Pending_ && !twoLevelRepW1Pending_ && !twoLevelSibW1Pending_ && e < homes) {
+                        if (tsRsg && (!tsRsg->collected || tsRsg->pending)) tryTsRsg(2U);
+                        if (earlyDrain && !gradientTiles_.SharedHome(e) &&
+                            !OwnerGradTail::Protect(homes, e, gradFirstBegin)) {
+                            tryStartEarlyDrain();
+                            if (earlyDrain->started && earlyDrain->pending) {
+                                while (earlyDrain->pending && ReadGmByPassDCache(db) < static_cast<int32_t>(sequence)) {
+                                    PipeBarrier<PIPE_ALL>();
+                                    if (!gradientTiles_.DrainReady<true>(*earlyDrain, workers, false, timer_, nullptr,
+                                                                         2U))
+                                        break;
+                                }
+                                PipeBarrier<PIPE_ALL>();
+                            }
                         }
-                        PipeBarrier<PIPE_ALL>();
+                    }
+                } else if (!sub && ((tsRsg && (!tsRsg->collected || tsRsg->pending)) || earlyDrain) &&
+                           !bwdW1Pending_ && !twoLevelRepW1Pending_ && !twoLevelSibW1Pending_ && e < homes) {
+                    if (tsRsg && (!tsRsg->collected || tsRsg->pending)) tryTsRsg(2U);
+                    if (earlyDrain && !gradientTiles_.SharedHome(e) &&
+                        !OwnerGradTail::Protect(homes, e, gradFirstBegin)) {
+                        tryStartEarlyDrain();
+                        if (earlyDrain->started && earlyDrain->pending) {
+                            while (earlyDrain->pending && ReadGmByPassDCache(db) < static_cast<int32_t>(sequence)) {
+                                PipeBarrier<PIPE_ALL>();
+                                if (!gradientTiles_.DrainReady<true>(*earlyDrain, workers, false, timer_, nullptr, 2U))
+                                    break;
+                            }
+                            PipeBarrier<PIPE_ALL>();
+                        }
                     }
 #endif
                 } else if (sub && !preparedD && prepareDyOnReplayLane && Dw2DzInputs(e).count) {
@@ -1690,7 +2300,8 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
             if (nextVisit < a.experts) {
                 const uint32_t nextExpert = BackwardExpert(nextVisit);
                 if (overlapNext) finishReplay(nextVisit, nextExpert, prefetched);
-                if (early && !window.more && !prefetched.started && PeerwiseSourceReady() && Rows(nextExpert)) {
+                if ((early || (aiv0OverlapReplay && primeExpert && visit == 0U)) &&
+                    !window.more && !prefetched.started && PeerwiseSourceReady() && Rows(nextExpert)) {
                     prefetched.started = true;
                     ReplaySourceRows<true>(worker, workers, nextExpert, true, nextVisit, nullptr, nullptr, &prefetched);
                     if (!prefetched.pending && !prefetched.more) publishReplay(nextVisit, nextExpert, Rows(nextExpert));
@@ -1701,7 +2312,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
         if (UsesWaveBackwardParams(a) && m) {
             if (FlexRecomputeParams(a)) {
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
-                if (!sub && earlyDrain && !bwdW1Pending_ && e < homes && !gradientTiles_.SharedHome(e)) {
+                if (!sub && earlyDrain && !bwdW1Pending_ && !twoLevelRepW1Pending_ && !twoLevelSibW1Pending_ && e < homes && !gradientTiles_.SharedHome(e)) {
                     tryStartEarlyDrain();
                     for (;;) {
                         bool g1Ready = true;
@@ -1713,6 +2324,14 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                             }
                         }
                         if (g1Ready) break;
+                        if (preReduce && (!preReduce->collected || preReduce->pending) &&
+                            !bwdW1Pending_ && !twoLevelRepW1Pending_ && !twoLevelSibW1Pending_) {
+                            tryPreReduce(2U);
+                        }
+                        if (tsRsg && (!tsRsg->collected || tsRsg->pending) &&
+                            !bwdW1Pending_ && !twoLevelRepW1Pending_ && !twoLevelSibW1Pending_) {
+                            tryTsRsg(2U);
+                        }
                         if (earlyDrain->started && earlyDrain->pending) {
                             PipeBarrier<PIPE_ALL>();
                             if (gradientTiles_.DrainReady<true>(*earlyDrain, workers, false, timer_, nullptr, 4U))
@@ -1762,16 +2381,10 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
         // Also runs on workers with no gradient tile, including short tails.
         // Never make the last W1 stripe depend on a later slot's dX.
         if (pullW1 && w1Row_ < a.hidden) PullW1Chunk(e, a.hidden / 256U);
-#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
-        if (sub == 0 && bwdW1Pending_ && replica_.IsReplicaSlot(e)) {
-            RetireBackwardReplicaGet(0U, bwdReplicaWeightWorkers_, bwdW1PeersLo_, bwdW1PeersHi_);
-            bwdW1Pending_ = false;
-        }
-#endif
         PublishFlag(DZ_DONE, e, VCore(), 1);
         // SwiGLUGrad reads the saved activation and p. Only token-axis X
         // quantization needs the incoming BF16 rows from every replay producer.
-        if (sub && replayInConsume) {
+        if (sub && replayThisVisit) {
 #ifdef DEEPEP_MEGAMOE_UDMA
             if (window.pending) finishWindow();  // No gradient tile on this lane.
 #endif
@@ -1782,6 +2395,8 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                                  early ? &window : nullptr);
             }
             if (!early || window.more) publishReplay(visit, e, m);
+        } else if (sub && replayInConsume && !replayThisVisit) {
+            publishReplay(visit, e, m);
         }
         // The replay lane may have prepared dY during a dHp wait. Otherwise
         // only the designated lane publishes D_WGRAD_READY for this worker.
@@ -1799,13 +2414,33 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                 else
                     PrepareXExpert(e, false);
             }
+            // Retire W1_T GET / copy ONLY after DZ_DONE and WGRAD_READY are published
+            // so sibling dW2/dW1 never stalls behind another rank's SwiGLU/DB work.
+            if (visit == 0U) retireTwoLevelW1Get();
+            if (replica_.IsReplicaSlot(e)) retireBwdW1();
+            if (replica_.IsReplicaSlot(e)) finishTwoLevelW1Slot(1U << (e - homes));
+            if (hasReplicaPhase && visit + 1U == a.experts - homes) {
+                retireBwdW1();
+                finishTwoLevelW1();
+            }
         }
         // Gradient and quantizer UB lifetimes have ended. An unstarted
         // deferred X still has no WGRAD_READY, so its local dW cannot be read.
         // AIV1 retains the replay GET and dX QP. Never enter from inside a
         // requantization ping-pong, a weight pull, or a shared UB lifetime.
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
-        if (earlyDrain && !bwdW1Pending_ && m && e < a.experts / 2 &&
+        if (!sub && preReduce &&
+            (!preReduce->collected ||
+             (preReduce->pending &&
+              (preReduce->nextMatrix == 1U ||
+               (!bwdW1Pending_ && !twoLevelRepW1Pending_ && !twoLevelSibW1Pending_))))) {
+            tryPreReduce(2U);
+        }
+        if (!sub && tsRsg && (!tsRsg->collected || tsRsg->pending) &&
+            !bwdW1Pending_ && !twoLevelRepW1Pending_ && !twoLevelSibW1Pending_ && e < homes) {
+            tryTsRsg(2U);
+        }
+        if (earlyDrain && !bwdW1Pending_ && !twoLevelRepW1Pending_ && !twoLevelSibW1Pending_ && m && e < a.experts / 2 &&
             (ownerDp || Begin(e + 1) < Begin(a.experts / 2))) {
             auto& live = *earlyDrain;
             tryStartEarlyDrain();
@@ -2027,6 +2662,12 @@ __aicore__ inline bool FusedTrain::FindReadyDw1(bool priorityOnly)
         const uint32_t bit = 1U << e;
         if (queue.exhausted & bit) continue;
         if (priorityOnly && e < a.experts / 2U && !gradientTiles_.SharedHome(e)) continue;
+        if (e >= a.experts / 2U && (twoLevelWeightRepMask_ & (1U << (e - a.experts / 2U))) &&
+            !(twoLevelWeightReleasedMask_ & (1U << (e - a.experts / 2U)))) {
+            if (!TwoLevelWeightSibsReady(a, replica_, gradientTiles_, e)) continue;
+            DataSyncBarrier<MemDsbT::ALL>();
+            twoLevelWeightReleasedMask_ |= (1U << (e - a.experts / 2U));
+        }
         --budget;
         if (!(queue.xReady & bit)) {
             auto* x = reinterpret_cast<__gm__ int32_t*>(FlagAddress(WGRAD_READY, e, 0));
@@ -2040,12 +2681,14 @@ __aicore__ inline bool FusedTrain::FindReadyDw1(bool priorityOnly)
             }
         }
         const uint32_t rows = Rows(e), k = (rows + 63U) / 64U * 64U;
+        const uint32_t totalTiles = 2U * Dw2Jobs();
+        const uint32_t firstSplit = totalTiles - NonSharedDw1Tail(e, totalTiles, k);
         const Dw1StripeInputs inputs{rows};
 #ifdef DEEPEP_MEGAMOE_TIMER
         bool sawX = false;
 #endif
         const uint32_t first = queue.first[e];
-        for (uint32_t job = first; job < 2U * Dw2Jobs(); job += 32U) {
+        for (uint32_t job = first; job < firstSplit; job += 32U) {
             if (queue.retired[e] & (1U << (job / 32U))) continue;
             const auto c = WeightBlockCoord(Catlass::GemmCoord{2U * a.ffn, a.hidden, k}, job);
             // A full-K tile is immutable once both of its own operands
@@ -2064,7 +2707,7 @@ __aicore__ inline bool FusedTrain::FindReadyDw1(bool priorityOnly)
             }
             queue.expert = e;
             queue.job = job;
-            queue.owned = OwnedTileMask(first, 2U * Dw2Jobs());
+            queue.owned = OwnedTileMask(first, firstSplit);
             return true;
         }
 #ifdef DEEPEP_MEGAMOE_TIMER
@@ -2082,12 +2725,16 @@ __aicore__ inline bool FusedTrain::CanRunReadyDw1Tile(bool priorityOnly)
     while (dw1Expert_ < a.experts) {
         const uint32_t rows = Rows(dw1Expert_);
         if (rows) {
-            Scheduler scheduler(Catlass::GemmCoord{2 * a.ffn, a.hidden, (rows + 63) / 64 * 64},
+            const uint32_t k = (rows + 63U) / 64U * 64U;
+            Scheduler scheduler(Catlass::GemmCoord{2 * a.ffn, a.hidden, k},
                                 Catlass::MatrixCoord{256U, 256U});
-            if (dw1Job_ < scheduler.GetCoreLoops()) {
+            const uint32_t totalTiles = scheduler.GetCoreLoops();
+            const uint32_t tail = NonSharedDw1Tail(dw1Expert_, totalTiles, k);
+            const uint32_t firstSplit = totalTiles - tail;
+            if (dw1Job_ < firstSplit) {
                 if (DzStripes()) {
                     const uint32_t stripe =
-                        WeightBlockCoord(Catlass::GemmCoord{2 * a.ffn, a.hidden, (rows + 63) / 64 * 64}, dw1Job_).m() %
+                        WeightBlockCoord(Catlass::GemmCoord{2 * a.ffn, a.hidden, k}, dw1Job_).m() %
                         DzStripes();
                     if (ReadGmByPassDCache(DzStripeReady(dw1Expert_, stripe)) < static_cast<int32_t>(rows))
                         return false;
@@ -2103,8 +2750,16 @@ __aicore__ inline bool FusedTrain::CanRunReadyDw1Tile(bool priorityOnly)
                             FlagAddress(WGRAD_READY, dw1Expert_, 0))) < static_cast<int32_t>(GetBlockNum())) return false;
                     dw1XReady_ = GetBlockNum();
                 }
+                if (dw1Expert_ >= a.experts / 2U &&
+                    (twoLevelWeightRepMask_ & (1U << (dw1Expert_ - a.experts / 2U))) &&
+                    !(twoLevelWeightReleasedMask_ & (1U << (dw1Expert_ - a.experts / 2U)))) {
+                    if (!TwoLevelWeightSibsReady(a, replica_, gradientTiles_, dw1Expert_)) return false;
+                    DataSyncBarrier<MemDsbT::ALL>();
+                    twoLevelWeightReleasedMask_ |= (1U << (dw1Expert_ - a.experts / 2U));
+                }
                 return true;
             }
+            if (tail != 0U) return false;
         }
         ++dw1Expert_;
         SelectDw1Expert();
@@ -2117,6 +2772,12 @@ __aicore__ inline bool FusedTrain::CanRunReadyDw1Tile(bool priorityOnly)
 
 __aicore__ inline Gemm::Params FusedTrain::MakeDw1Params(uint32_t expert, uint32_t k) const
 {
+    if (a.balanceMap && expert >= a.experts / 2U &&
+        (twoLevelWeightRepMask_ & (1U << (expert - a.experts / 2U))) &&
+        !(twoLevelWeightReleasedMask_ & (1U << (expert - a.experts / 2U)))) {
+        WaitTwoLevelWeightSibs(a, replica_, gradientTiles_, expert);
+        twoLevelWeightReleasedMask_ |= (1U << (expert - a.experts / 2U));
+    }
     const uint32_t before = PadBegin(expert);
     return MakeParams(Addr(a.zt + uint64_t(before) * 2 * a.ffn), Addr(a.xt + uint64_t(before) * a.hidden),
                       Addr(a.szt + uint64_t(before / 32) * 2 * a.ffn), Addr(a.sxt + uint64_t(before / 32) * a.hidden),
@@ -2135,12 +2796,16 @@ __aicore__ inline bool FusedTrain::TryRunLocalDw1(MegaMoeBalance::GradientPoll& 
             local.NextExpert();
             continue;
         }
+        const uint32_t totalTiles = 2U * Dw2Jobs();
+        const uint32_t k = (rows + 63U) / 64U * 64U;
+        const uint32_t tail = NonSharedDw1Tail(e, totalTiles, k);
+        const uint32_t firstSplit = totalTiles - tail;
         if (local.job == UINT32_MAX) local.job = FirstWeightJob200B(e, true);
-        if (local.job >= 2U * Dw2Jobs()) {
+        if (local.job >= firstSplit) {
+            if (tail != 0U) return false;
             local.NextExpert();
             continue;
         }
-        const uint32_t k = (rows + 63U) / 64U * 64U;
         const auto coord = WeightBlockCoord(Catlass::GemmCoord{2 * a.ffn, a.hidden, k}, local.job);
         if (ReadGmByPassDCache(DzStripeReady(e, coord.m() % DzStripes())) < static_cast<int32_t>(rows))
             return false;
@@ -2154,7 +2819,7 @@ __aicore__ inline bool FusedTrain::TryRunLocalDw1(MegaMoeBalance::GradientPoll& 
                                             coord.n() * 256, 256, 256, k, 256, 0x4237);
         DataSyncBarrier<MemDsbT::ALL>();
         RunGradientJob(MakeDw1Params(e, k), local.job, e, 0);
-        local.RetireTile(2U * Dw2Jobs());
+        local.RetireTile(tail != 0U ? UINT32_MAX : totalTiles);
         return true;
     }
     return false;
@@ -2226,8 +2891,10 @@ __aicore__ inline bool FusedTrain::TryStripedDw2(uint32_t e, uint32_t rows, uint
     const uint32_t k = (rows + 63U) / 64U * 64U;
     const Dw2StripeInputs inputs{rows};
     const Catlass::GemmCoord shape{a.hidden, a.ffn, k};
+    const uint32_t splitStart =
+        Dw2Jobs() - EarlyDw2NonSharedTail(a, gradientTiles_, e, hotExpert_, rows, Dw2Jobs(), GetBlockNum());
     uint32_t bit = 1U;
-    for (uint32_t job = first; job < Dw2Jobs(); job += 32U, bit <<= 1U) {
+    for (uint32_t job = first; job < splitStart; job += 32U, bit <<= 1U) {
         if (stripedDw2Done_ & bit) continue;
         const auto coord = WeightBlockCoord(shape, job);
         if (!inputs.DyReady(ReadGmByPassDCache(DyStripeLine(e, coord.m())))) continue;
@@ -2323,6 +2990,7 @@ __aicore__ inline bool FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
     return dzChecked;
 }
 
+DEEPEP_MEGAMOE_FLEX_STAGE
 __aicore__ inline void FusedTrain::ComputeEarlyDw2()
 {
     // All dZ producers retire dB reads. For a majority expert only the
@@ -2347,20 +3015,31 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
             const uint32_t k = (rows + 63) / 64 * 64;
             const uint32_t firstJob = FirstDxDw2Job(e, false);
             const bool partial = visit == dw2DonorVisit_ && dw2Job_ != firstJob;
+            const uint32_t workers = GetBlockNum();
             const uint32_t jobs = ((a.hidden + 255) / 256) * ((a.ffn + 255) / 256);
-            const bool completed = readyGrad_ && stripedDw2Done_ &&
+            const uint32_t nonSharedTail =
+                EarlyDw2NonSharedTail(a, gradientTiles_, e, hotExpert_, rows, jobs, workers);
+            const uint32_t firstSplit = jobs - nonSharedTail;
+            const uint32_t end = jobs + nonSharedTail;
+            const uint32_t tailFirst =
+                firstJob < firstSplit
+                    ? firstJob + ((firstSplit - firstJob + workers - 1U) / workers) * workers
+                    : firstJob;
+            const bool completed = (nonSharedTail == 0U) && readyGrad_ && stripedDw2Done_ &&
                                    stripedDw2Done_ == OwnedTileMask(firstJob, jobs);
-            if (!completed && visit >= dw2DonorVisit_ && (!partial || dw2Job_ < jobs)) {
+            const bool hasTailFromBorrowed = (visit < dw2DonorVisit_) && (nonSharedTail != 0U) && (tailFirst < end);
+            const bool hasWork = (visit >= dw2DonorVisit_) && (!partial || dw2Job_ < end);
+            if (!completed && (hasWork || hasTailFromBorrowed)) {
                 const auto params = MakeDw2Params(e, k);
                 MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW2, e, 0, a.hidden,
                                                     static_cast<uint32_t>(-1), 256, 256, k, a.ffn);
-                uint32_t first = partial ? dw2Job_ : firstJob;
+                uint32_t first = hasTailFromBorrowed ? tailFirst : (partial ? dw2Job_ : firstJob);
                 // On large replicas keep holes in one full-K persistent drain.
                 // A partial donor's cursor is not relative to firstJob.
                 const uint32_t sparse = guestPipe_ && !partial && e >= a.experts / 2 && rows >= kLargeGuestRows
                                             ? stripedDw2Done_ : 0U;
                 uint32_t done = sparse ? 0U : stripedDw2Done_;
-                while (done && first < jobs) {
+                while (done && first < firstSplit) {
                     if (!(done & 1U)) RunGradientJob(params, first, e, 1);
                     done >>= 1U;
                     first += GetBlockNum();
@@ -2375,10 +3054,15 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
                                                        [&](uint32_t i) __aicore__ { return Rows(i); });
                     cubeGemm->RunWeight(params, a.transposeWeightGrad, true, first,
                                         jobs + tail, jobs - tail);
-                } else if (first >= jobs) {
+                } else if (first >= end) {
                     // All assigned tiles were published by the stripe consumer.
                 } else if (!needsPublish) {
-                    cubeGemm->RunWeightRange(params, first, a.transposeWeightGrad, MegaMoeFlexTrain::Fp32WeightGrad(a));
+                    if (nonSharedTail != 0U) {
+                        cubeGemm->RunWeight(params, a.transposeWeightGrad, true, first, end, firstSplit);
+                    } else {
+                        cubeGemm->RunWeightRange(params, first, a.transposeWeightGrad,
+                                                 MegaMoeFlexTrain::Fp32WeightGrad(a));
+                    }
                 } else {
                     auto* flags = gradientTiles_.Flags(a.rank, e, 1);
                     const bool packed = gradientTiles_.packedPartials && e >= a.experts / 2;
@@ -2465,16 +3149,15 @@ __aicore__ inline void FusedTrain::RunExpertDw1(uint32_t e)
         readyDw1_.exhausted |= 1U << e;
         return;
     }
+    if (e >= a.experts / 2U && (twoLevelWeightRepMask_ & (1U << (e - a.experts / 2U))) &&
+        !(twoLevelWeightReleasedMask_ & (1U << (e - a.experts / 2U)))) {
+        if (!TwoLevelWeightSibsReady(a, replica_, gradientTiles_, e)) return;
+        DataSyncBarrier<MemDsbT::ALL>();
+        twoLevelWeightReleasedMask_ |= (1U << (e - a.experts / 2U));
+    }
     const uint32_t k = (rows + 63U) / 64U * 64U;
     const auto params = MakeDw1Params(e, k);
     MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW1, e, 0U, 2U * a.ffn);
-    const uint32_t sparse = guestPipe_ && e >= a.experts / 2U && rows >= kLargeGuestRows ? done : 0U;
-    if (sparse) done = 0U;
-    while (done && job < total) {
-        if (!(done & 1U)) RunGradientJob(params, job, e, 0);
-        done >>= 1U;
-        job += GetBlockNum();
-    }
     if (job < total) {
         auto* flags = gradientTiles_.Flags(a.rank, e, 0);
         const bool packed = gradientTiles_.packedPartials && e >= a.experts / 2U;
@@ -2487,7 +3170,7 @@ __aicore__ inline void FusedTrain::RunExpertDw1(uint32_t e)
                 MegaMoeBalance::WriteGradientTilePairFlags(flags, a.balanceEpoch, row, col,
                                                           gradientTiles_.OutputCols(0));
                 RecordReplicaRelease(e, 0, row, col);
-            }, sparse);
+            }, done);
     }
     earlyDw1Done_ |= 1U << e;
     readyDw1_.retired[e] = fullMask;
@@ -2523,6 +3206,7 @@ __aicore__ inline void FusedTrain::PrepareXExpert(uint32_t e, bool forward)
     PublishFlag(WGRAD_READY, e, worker, 1);
 }
 
+DEEPEP_MEGAMOE_FLEX_STAGE
 __aicore__ inline void FusedTrain::ComputeWgrad(uint32_t tailMask)
 {
 #ifdef DEEPEP_MEGAMOE_TIMER
@@ -2531,54 +3215,105 @@ __aicore__ inline void FusedTrain::ComputeWgrad(uint32_t tailMask)
             0, dw1BlockedX_, 1, UINT32_MAX, 0, 0, dw1BlockedDz_, dw1BeforeAggregate_, 0x4281);
     }
 #endif
-    // A fully borrowed dX/dW2 pair can bypass the last producer. Rejoin
-    // those slots before consuming an unchecked token dZ or publishing DW_DONE.
-    for (; dw1Expert_ < a.experts; ++dw1Expert_, SelectDw1Expert(), dw1Job_ = FirstDw1Job()) {
-        if (readyGrad_ && (earlyDw1Done_ & (1U << dw1Expert_))) continue;
-        const uint32_t rows = Rows(dw1Expert_);
-        if (!rows) continue;
-        if (readyGrad_ && (lateGradFence_ & (1U << dw1Expert_))) {
-            WaitWorkers(DZ_DONE, dw1Expert_, VCores());
-            WaitWorkers(D_WGRAD_READY, dw1Expert_, GetBlockNum());
+    // Ready-first 2-pass worklist (zero stack arrays): Pass 1 dispatches every
+    // expert (< 64) whose WGRAD_READY/DZ/sibling weights are already ready so an
+    // earlier slow AIV_BW_DISPATCH or sibling weight copy never stalls ready Cubes.
+    // Pass 2 drains all remaining experts in deterministic order.
+    const uint32_t savedExpert = dw1Expert_;
+    const uint32_t savedJob = dw1Job_;
+    const bool savedPriority = priorityDw1_;
+    uint64_t pass1Done = 0ULL;
+    for (uint32_t pass = 0U; pass < 2U; ++pass) {
+        if (pass == 1U) {
+            dw1Expert_ = savedExpert;
+            dw1Job_ = savedJob;
+            priorityDw1_ = savedPriority;
         }
-        const uint32_t k = (rows + 63U) / 64U * 64U;
-        Scheduler scheduler(Catlass::GemmCoord{2U * a.ffn, a.hidden, k}, Catlass::MatrixCoord{256U, 256U});
-        if (dw1Job_ >= scheduler.GetCoreLoops()) continue;
-        WaitWorkers(WGRAD_READY, dw1Expert_, GetBlockNum());
-        const auto params = MakeDw1Params(dw1Expert_, k);
-        uint32_t done = readyGrad_ ? readyDw1_.retired[dw1Expert_] : 0U;
-        if (done && done == OwnedTileMask(dw1Job_, 2U * Dw2Jobs())) continue;
-        MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW1, dw1Expert_, 0U, 2U * a.ffn);
-        // The large replica drain can prefetch across borrowed holes. All
-        // other paths consume the holes one at a time before the suffix.
-        const uint32_t sparse = guestPipe_ && dw1Expert_ >= a.experts / 2 && rows >= kLargeGuestRows ? done : 0U;
-        if (sparse) done = 0U;
-        while (done && dw1Job_ < scheduler.GetCoreLoops()) {
-            if (!(done & 1U)) RunGradientJob(params, dw1Job_, dw1Expert_, 0);
-            done >>= 1U;
-            dw1Job_ += GetBlockNum();
-        }
-        if (dw1Job_ >= scheduler.GetCoreLoops()) continue;
-        const bool needsPublish =
-            a.balanceMap && (dw1Expert_ >= a.experts / 2 || gradientTiles_.SharedHome(dw1Expert_));
-        if (!needsPublish) {
-            // Non-shared home experts (both BF16 and FP32 dW) need only the end-of-Wgrad FIX fence.
-            cubeGemm->RunWeightRange(params, dw1Job_, a.transposeWeightGrad, MegaMoeFlexTrain::Fp32WeightGrad(a));
-            dw1Job_ = scheduler.GetCoreLoops();
-        } else {
-            auto* flags = gradientTiles_.Flags(a.rank, dw1Expert_, 0);
-            const bool packed = gradientTiles_.packedPartials && dw1Expert_ >= a.experts / 2;
-            cubeGemm->RunWeightPublishRange(
-                params, dw1Job_, a.transposeWeightGrad, MegaMoeFlexTrain::Fp32WeightGrad(a), packed,
-                [&](uint32_t row, uint32_t col) __aicore__ {
+        for (; dw1Expert_ < a.experts; ++dw1Expert_, SelectDw1Expert(), dw1Job_ = FirstDw1Job()) {
+            if (pass == 0U && dw1Expert_ >= 64U) continue;
+            if (pass == 1U && dw1Expert_ < 64U && (pass1Done & (1ULL << dw1Expert_))) continue;
+            if (readyGrad_ && (earlyDw1Done_ & (1U << dw1Expert_))) {
+                if (pass == 0U) pass1Done |= (1ULL << dw1Expert_);
+                continue;
+            }
+            const uint32_t rows = Rows(dw1Expert_);
+            if (!rows) {
+                if (pass == 0U) pass1Done |= (1ULL << dw1Expert_);
+                continue;
+            }
+            const uint32_t k = (rows + 63U) / 64U * 64U;
+            Scheduler scheduler(Catlass::GemmCoord{2U * a.ffn, a.hidden, k}, Catlass::MatrixCoord{256U, 256U});
+            const uint32_t totalTiles = scheduler.GetCoreLoops();
+            const uint32_t tail = NonSharedDw1Tail(dw1Expert_, totalTiles, k);
+            const uint32_t firstSplit = totalTiles - tail;
+            if (dw1Job_ >= totalTiles + tail) {
+                if (pass == 0U) pass1Done |= (1ULL << dw1Expert_);
+                continue;
+            }
+            if (pass == 0U) {
+                if (readyGrad_ && (lateGradFence_ & (1U << dw1Expert_))) {
+                    if (ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(
+                            FlagAddress(DZ_DONE, dw1Expert_, 0))) < static_cast<int32_t>(VCores()) ||
+                        ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(
+                            FlagAddress(D_WGRAD_READY, dw1Expert_, 0))) < static_cast<int32_t>(GetBlockNum())) {
+                        continue;
+                    }
+                }
+                if (ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(
+                        FlagAddress(WGRAD_READY, dw1Expert_, 0))) < static_cast<int32_t>(GetBlockNum())) {
+                    continue;
+                }
+                if (a.balanceMap && dw1Expert_ >= a.experts / 2U &&
+                    (twoLevelWeightRepMask_ & (1U << (dw1Expert_ - a.experts / 2U))) &&
+                    !(twoLevelWeightReleasedMask_ & (1U << (dw1Expert_ - a.experts / 2U)))) {
+                    if (!TwoLevelWeightSibsReady(a, replica_, gradientTiles_, dw1Expert_)) continue;
+                    twoLevelWeightReleasedMask_ |= (1U << (dw1Expert_ - a.experts / 2U));
+                }
+                DataSyncBarrier<MemDsbT::ALL>();
+                pass1Done |= (1ULL << dw1Expert_);
+            } else {
+                if (readyGrad_ && (lateGradFence_ & (1U << dw1Expert_))) {
+                    WaitWorkers(DZ_DONE, dw1Expert_, VCores());
+                    WaitWorkers(D_WGRAD_READY, dw1Expert_, GetBlockNum());
+                }
+                WaitWorkers(WGRAD_READY, dw1Expert_, GetBlockNum());
+            }
+            const auto params = MakeDw1Params(dw1Expert_, k);
+            uint32_t done = readyGrad_ ? readyDw1_.retired[dw1Expert_] : 0U;
+            if (tail == 0U && done && done == OwnedTileMask(dw1Job_, 2U * Dw2Jobs())) continue;
+            MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW1, dw1Expert_, 0U, 2U * a.ffn);
+            if (dw1Job_ >= totalTiles + tail) continue;
+            const bool needsPublish =
+                a.balanceMap && (dw1Expert_ >= a.experts / 2 || gradientTiles_.SharedHome(dw1Expert_));
+            if (!needsPublish) {
+                // Non-shared home experts (both BF16 and FP32 dW) need only the end-of-Wgrad FIX fence.
+                if (done != 0U) {
+                    cubeGemm->RunWeight(params, a.transposeWeightGrad, MegaMoeFlexTrain::Fp32WeightGrad(a), dw1Job_,
+                                        tail != 0U ? totalTiles + tail : totalTiles,
+                                        tail != 0U ? firstSplit : 0xffffffffU, done);
+                } else if (tail != 0U) {
+                    cubeGemm->RunWeight(params, a.transposeWeightGrad, true, dw1Job_, totalTiles + tail, firstSplit);
+                } else {
+                    cubeGemm->RunWeightRange(params, dw1Job_, a.transposeWeightGrad, MegaMoeFlexTrain::Fp32WeightGrad(a));
+                }
+                dw1Job_ = totalTiles + tail;
+            } else {
+                auto* flags = gradientTiles_.Flags(a.rank, dw1Expert_, 0);
+                const bool packed = gradientTiles_.packedPartials && dw1Expert_ >= a.experts / 2;
+                cubeGemm->RunWeightPublishRange(
+                    params, dw1Job_, a.transposeWeightGrad, MegaMoeFlexTrain::Fp32WeightGrad(a), packed,
+                    [&](uint32_t row, uint32_t col) __aicore__ {
 #ifdef DEEPEP_MEGAMOE_TIMER
-                    GradientPublishTimer publish(timer_, false, dw1Expert_, row, col, k, gradientTiles_.OutputCols(0));
+                        GradientPublishTimer publish(timer_, false, dw1Expert_, row, col, k,
+                                                     gradientTiles_.OutputCols(0));
 #endif
-                    MegaMoeBalance::WriteGradientTilePairFlags(flags, a.balanceEpoch, row, col,
-                                                              gradientTiles_.OutputCols(0));
-                    RecordReplicaRelease(dw1Expert_, 0, row, col);
-                }, sparse);
-            dw1Job_ = scheduler.GetCoreLoops();
+                        MegaMoeBalance::WriteGradientTilePairFlags(flags, a.balanceEpoch, row, col,
+                                                                   gradientTiles_.OutputCols(0));
+                        RecordReplicaRelease(dw1Expert_, 0, row, col);
+                    },
+                    done);
+                dw1Job_ = scheduler.GetCoreLoops();
+            }
         }
     }
     // Only local homes without contributors, already acquired above.
@@ -2602,6 +3337,7 @@ __aicore__ inline void FusedTrain::ComputeWgrad(uint32_t tailMask)
     PublishFlag(DW_DONE, 0, GetBlockIdx(), 1);
 }
 
+DEEPEP_MEGAMOE_FLEX_STAGE
 __aicore__ inline void FusedTrain::ComputeSharedDhp()
 {
     auto& s = a.shared;
@@ -2661,17 +3397,63 @@ __aicore__ inline void FusedTrain::ComputeSharedDhp()
     PipeBarrier<PIPE_ALL>();
 }
 
+template <class QuantFn>
+DEEPEP_MEGAMOE_FLEX_STAGE
+__aicore__ inline void PrepareSharedDyInputImpl(const MegaMoeSharedBF16::SharedBF16Args& s,
+                                                MegaMoeTrainTimerDevice* timer_,
+                                                uint32_t worker, uint32_t workers,
+                                                const QuantFn& TokenQuantRows);
+
+template <class QuantFn, class PublishFn>
+DEEPEP_MEGAMOE_FLEX_STAGE
+__aicore__ inline void PrepareSharedRestInputsImpl(const MegaMoeSharedBF16::SharedBF16Args& s,
+                                                   MegaMoeTrainTimerDevice* timer_,
+                                                   uint32_t worker, uint32_t workers,
+                                                   const QuantFn& TokenQuantRows,
+                                                   const PublishFn& publishSharedVector);
+
+DEEPEP_MEGAMOE_FLEX_STAGE
 __aicore__ inline void FusedTrain::PrepareSharedGradientInputs()
 {
-    const auto& s = a.shared;
     const uint32_t worker = VCore() / 2, workers = GetBlockNum();
+    const auto quantSharedRows = [&](uint64_t source, uint64_t q, uint64_t scale, uint32_t width,
+                                     uint32_t w, uint32_t ws, uint32_t rows, uint32_t firstRow,
+                                     uint32_t paddedBefore, uint32_t pitch) __aicore__ {
+        TokenQuantRows(source, q, scale, width, w, ws, rows, firstRow, paddedBefore, pitch);
+    };
+    const auto publishSharedVector = [&](uint32_t value) __aicore__ {
+        PublishFlag(SHARED_VECTOR, 0, worker, value);
+    };
+    PrepareSharedDyInputImpl(a.shared, timer_, worker, workers, quantSharedRows);
+    PrepareSharedRestInputsImpl(a.shared, timer_, worker, workers, quantSharedRows, publishSharedVector);
+}
+
+template <class QuantFn>
+DEEPEP_MEGAMOE_FLEX_STAGE
+__aicore__ inline void PrepareSharedDyInputImpl(const MegaMoeSharedBF16::SharedBF16Args& s,
+                                                MegaMoeTrainTimerDevice* timer_,
+                                                uint32_t worker, uint32_t workers,
+                                                const QuantFn& TokenQuantRows)
+{
     if (s.quantizeBackwardTokens) {
         MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIV_BW_SHARED_TOKEN_QUANT, 0, 0, s.m);
         // The shared dHp uses H-axis dY, so this work can run while the
         // Cubes compute dHp. The final SHARED_VECTOR value publishes the token operands.
-        TokenQuantRows(s.dy, s.mxDyToken.data, s.mxDyToken.scale, s.h, worker, workers, s.m, 0, 0);
+        const uint32_t dyPad = (s.m + 63) / 64 * 64;
+        const uint32_t dyPitch = MegaMoeTrainW8A8::SharedTokenPitch(dyPad, s.quantizeBackwardTokens);
+        TokenQuantRows(s.dy, s.mxDyToken.data, s.mxDyToken.scale, s.h, worker, workers, s.m, 0, 0, dyPitch);
         PipeBarrier<PIPE_ALL>();
     }
+}
+
+template <class QuantFn, class PublishFn>
+DEEPEP_MEGAMOE_FLEX_STAGE
+__aicore__ inline void PrepareSharedRestInputsImpl(const MegaMoeSharedBF16::SharedBF16Args& s,
+                                                   MegaMoeTrainTimerDevice* timer_,
+                                                   uint32_t worker, uint32_t workers,
+                                                   const QuantFn& TokenQuantRows,
+                                                   const PublishFn& publishSharedVector)
+{
     const bool sharedMx = MegaMoeFlexTrain::kOnly || s.mxDy.data;
     const uint32_t groupRows = sharedMx ? MegaMoeImpl::kMxSharedBackwardRows : MegaMoeImpl::kBf16SharedDownRows;
     const uint32_t groups = (s.m + groupRows - 1) / groupRows, columns = (s.f + 255) / 256;
@@ -2710,30 +3492,32 @@ __aicore__ inline void FusedTrain::PrepareSharedGradientInputs()
     if (sharedMx) {
         // Token-axis scales can span producers. Feature-axis dX can already consume ready rows.
         MegaMoeImpl::WaitUntilGmFlagAtLeast(dz + (groups - 1) * MegaMoeImpl::INT_CACHELINE, workers);
+        const uint32_t pad = (s.m + 63) / 64 * 64;
+        const uint32_t pitch = MegaMoeTrainW8A8::SharedTokenPitch(pad, s.quantizeBackwardTokens);
         if (s.savedGateUp) {
             TokenQuantRows(s.activation, s.mxActivationToken.data, s.mxActivationToken.scale, s.f, worker, workers,
-                           s.m, 0, 0);
+                           s.m, 0, 0, pitch);
         } else {
             MegaMoeSharedBF16::SharedTokenQuantActivationFp32(s, worker, workers);
         }
         // Release shared dW2 before converting dZ. Idle lanes also publish both stages.
-        PublishFlag(SHARED_VECTOR, 0, worker, 1);
+        publishSharedVector(1U);
         // dW2 only consumes dY and activation. X is needed by dW1, which
         // waits for kTokenDzReady from every worker, including empty lanes.
         if (s.quantizeBackwardTokens) {
-            TokenQuantRows(s.x, s.mxXToken.data, s.mxXToken.scale, s.h, worker, workers, s.m, 0, 0);
+            TokenQuantRows(s.x, s.mxXToken.data, s.mxXToken.scale, s.h, worker, workers, s.m, 0, 0, pitch);
             PipeBarrier<PIPE_ALL>();
         }
-        const uint32_t pad = (s.m + 63) / 64 * 64;
         for (uint32_t i = 0; i < 2; ++i) {
-            auto dst = MegaMoeSharedBF16::Offset(s.mxDzToken, uint64_t(i) * s.f * pad);
-            TokenQuantRows(s.dz + uint64_t(i) * size * 2, dst.data, dst.scale, s.f, worker, workers, s.m, 0, 0);
+            auto dst = MegaMoeSharedBF16::Offset(s.mxDzToken, uint64_t(i) * s.f * pitch);
+            TokenQuantRows(s.dz + uint64_t(i) * size * 2, dst.data, dst.scale, s.f, worker, workers, s.m, 0, 0, pitch);
         }
     }
     const uint32_t complete = sharedMx ? MegaMoeSharedBF16::kTokenDzReady : 1U;
-    PublishFlag(SHARED_VECTOR, 0, worker, complete);
+    publishSharedVector(complete);
 }
 
+DEEPEP_MEGAMOE_FLEX_STAGE
 __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients(KernelGemm* sharedGemm)
 {
     const auto& s = a.shared;
@@ -2759,10 +3543,21 @@ __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients(KernelGemm* sh
         // Ready covers both dZ planes and their scales. One core accumulates
         // the two K segments in a single L0C tile before writing dxGate.
         const uint32_t totalDxTiles = groups * columns;
+        const bool swizzleSharedDx = groups >= 4U && columns > 8U;
+        const auto dxCoord = [&](uint32_t linearJob, uint32_t& outRow, uint32_t& outCol) __aicore__ {
+            if (swizzleSharedDx) {
+                const auto c = SwizzleWeightTile(linearJob, groups, columns);
+                outRow = c.m;
+                outCol = c.n;
+            } else {
+                outRow = linearJob / columns;
+                outCol = linearJob % columns;
+            }
+        };
         uint32_t waitedRow = 0U;
         for (uint32_t job = core; job < totalDxTiles; job += workers) {
-            const uint32_t row = job / columns;
-            const uint32_t col = job % columns;
+            uint32_t row = 0U, col = 0U;
+            dxCoord(job, row, col);
             if (row + 1U > waitedRow) {
                 sharedGemm->PrefetchNext(p0, job, row, col, false, true);
                 for (uint32_t r = waitedRow; r <= row; ++r) {
@@ -2777,11 +3572,17 @@ __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients(KernelGemm* sh
             for (uint32_t plane = 0; plane < 2U; ++plane) {
                 sharedGemm->Run(plane ? p1 : p0, job, row, col, 0xffffffffU, false, false, true,
                                 plane ? MxKSegment::Last : MxKSegment::First);
-            }
-            const uint32_t next = job + workers;
-            if (next < totalDxTiles) {
-                const uint32_t nextRow = next / columns;
-                sharedGemm->PrefetchNext(p0, next, nextRow, next % columns, false, true, nextRow + 1U <= waitedRow);
+                if (plane == 0U) {
+                    sharedGemm->PrefetchNext(p1, job, row, col, false, true, true);
+                } else {
+                    const uint32_t next = job + workers;
+                    if (next < totalDxTiles) {
+                        uint32_t nextRow = 0U, nextCol = 0U;
+                        dxCoord(next, nextRow, nextCol);
+                        sharedGemm->PrefetchNext(p0, next, nextRow, nextCol, false, true,
+                                               nextRow + 1U <= waitedRow);
+                    }
+                }
             }
         }
     } else {
@@ -2805,6 +3606,324 @@ __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients(KernelGemm* sh
 }
 
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+static constexpr uint32_t kBackwardMaxQpsPerOwnerNode = 4U;
+static constexpr uint32_t kBackwardMaxQpsPerOwnerNodeSmallWorld = 8U;
+static constexpr uint32_t kBackwardMaxQpsPerOwnerSingle = 24U;
+
+__aicore__ inline uint32_t BackwardReplicaOwnerCap(const TrainParams& a, uint32_t weightWorkers)
+{
+    const bool multiNode = (a.ranksPerNode > 1U && a.world > a.ranksPerNode);
+    const uint32_t nodeLimit =
+        a.world <= 32U ? kBackwardMaxQpsPerOwnerNodeSmallWorld : kBackwardMaxQpsPerOwnerNode;
+    const uint32_t limit = multiNode ? nodeLimit : kBackwardMaxQpsPerOwnerSingle;
+    return weightWorkers < limit ? weightWorkers : limit;
+}
+
+__aicore__ inline bool BackwardReplicaWorkerActive(const TrainParams& a, uint32_t owner,
+                                                   uint32_t worker, uint32_t weightWorkers,
+                                                   uint32_t& activeWorker, uint32_t& activeWorkers)
+{
+    const uint32_t cap = BackwardReplicaOwnerCap(a, weightWorkers);
+    const uint32_t firstW = (owner * cap) % weightWorkers;
+    activeWorker = (worker + weightWorkers - firstW) % weightWorkers;
+    activeWorkers = cap;
+    return activeWorker < cap;
+}
+
+__aicore__ inline void PublishBackwardReplicaPeerLines(
+    const TrainParams& a, const MegaMoeBalance::MxReplica& replica,
+    uint32_t w1MteSlots, uint32_t matrix, uint32_t targetPeer, uint32_t weightWorkers,
+    uint32_t skipSlotsMask = 0U)
+{
+    using namespace MegaMoeBalance;
+    const uint32_t worker = GetBlockIdx() / 2U;
+    const uint32_t home = static_cast<uint32_t>(replica.desc[kHomeExperts]);
+    const uint32_t slots = static_cast<uint32_t>(replica.desc[kPhysicalExperts]);
+    const int32_t readyStripes = static_cast<int32_t>((matrix ? a.ffn : a.hidden) / 256U);
+    for (uint32_t slot = home; slot < slots; ++slot) {
+        if (skipSlotsMask & (1U << (slot - home))) continue;
+        // Never publish a later slot's MTE stripes on retirement of the first GET.
+        if (!matrix && (w1MteSlots & (1U << (slot - home)))) continue;
+        const int32_t expert = ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(a.balanceMap) +
+                                                  uint64_t(a.rank) * slots + slot);
+        if (expert < 0) continue;
+        const uint32_t owner = static_cast<uint32_t>(expert) / home;
+        if (owner != targetPeer) continue;
+        uint32_t activeWorker = 0U, activeWorkers = 1U;
+        if (!BackwardReplicaWorkerActive(a, owner, worker, weightWorkers, activeWorker, activeWorkers)) continue;
+        for (uint32_t line = activeWorker; line < GetBlockNum(); line += activeWorkers) {
+            WriteGmByPassDCache(replica.Line(matrix, slot, line), readyStripes);
+        }
+    }
+}
+
+DEEPEP_MEGAMOE_FLEX_STAGE
+__aicore__ inline void SubmitBackwardReplicaGetHelper(
+    const TrainParams& a, const MegaMoeBalance::MxReplica& replica,
+    MegaMoeTrainTimerDevice* timer, uint32_t w1MteSlots,
+    uint32_t matrix, uint32_t targetPeer, uint32_t weightWorkers,
+    uint64_t skipPeersLo, uint64_t skipPeersHi,
+    uint64_t& peerMaskLo, uint64_t& peerMaskHi,
+    uint32_t skipSlotsMask = 0U)
+{
+    using namespace MegaMoeBalance;
+    const uint32_t worker = GetBlockIdx() / 2U;
+    if (worker >= weightWorkers) return;
+    const uint32_t home = static_cast<uint32_t>(replica.desc[kHomeExperts]);
+    const uint32_t slots = static_cast<uint32_t>(replica.desc[kPhysicalExperts]);
+    const uint32_t depth = matrix ? a.hidden : 2U * a.ffn;
+    const uint32_t rows = matrix ? a.ffn : a.hidden;
+    const uint64_t plane = uint64_t(rows) * depth;
+    const uint32_t qp = GetBlockNum() + worker;
+    GM_ADDR dstBaseData = reinterpret_cast<GM_ADDR>(matrix ? a.w2b : a.w1b);
+    GM_ADDR dstBaseScale = reinterpret_cast<GM_ADDR>(matrix ? a.s2b : a.s1b);
+    const int32_t readyStripes = static_cast<int32_t>(rows / 256U);
+    PipeBarrier<PIPE_ALL>();
+    LocalTensor<uint8_t> wqe{TPosition::VECIN, 0, 512};
+    auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr());
+    for (uint32_t slot = home; slot < slots; ++slot) {
+        if (skipSlotsMask & (1U << (slot - home))) continue;
+        if (!matrix && (w1MteSlots & (1U << (slot - home)))) continue;
+        const int32_t expert = ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(a.balanceMap) +
+                                                  uint64_t(a.rank) * slots + slot);
+        if (expert < 0) continue;
+        const uint32_t owner = static_cast<uint32_t>(expert) / home;
+        if (targetPeer != UINT32_MAX && owner != targetPeer) continue;
+        if (targetPeer == UINT32_MAX && owner != a.rank) {
+            const uint64_t bit = 1ULL << (owner & 63U);
+            if ((owner < 64U ? skipPeersLo : skipPeersHi) & bit) continue;
+        }
+        const auto source = replica.WeightSource(matrix, static_cast<uint32_t>(expert), plane);
+        const uint64_t dstOffset = uint64_t(slot - replica.weightSlotBase) * plane;
+        if (owner == a.rank) {
+            GM_ADDR localData = reinterpret_cast<GM_ADDR>(aclshmem_ptr(source.data, static_cast<int>(owner)));
+            GM_ADDR localScale = reinterpret_cast<GM_ADDR>(aclshmem_ptr(source.scale, static_cast<int>(owner)));
+            LocalTensor<uint8_t> ubBuf{TPosition::VECIN, 1024U, 32U * 1024U};
+            const uint32_t dataBlocks = static_cast<uint32_t>(plane / 32U);
+            const uint32_t dBase = dataBlocks / weightWorkers, dExtra = dataBlocks % weightWorkers;
+            const uint64_t dOff = (uint64_t(worker) * dBase + (worker < dExtra ? worker : dExtra)) * 32U;
+            const uint64_t dCnt = (dBase + uint32_t(worker < dExtra)) * 32U;
+            if (dCnt) MegaMoeImpl::CopyContiguous(dstBaseData + dstOffset + dOff, localData + dOff, dCnt, 0, 1, ubBuf);
+            const uint32_t sBlocks = static_cast<uint32_t>(plane / 1024U);
+            const uint32_t sBase = sBlocks / weightWorkers, sExtra = sBlocks % weightWorkers;
+            const uint64_t sOff = (uint64_t(worker) * sBase + (worker < sExtra ? worker : sExtra)) * 32U;
+            const uint64_t sCnt = (sBase + uint32_t(worker < sExtra)) * 32U;
+            if (sCnt) MegaMoeImpl::CopyContiguous(dstBaseScale + dstOffset / 32U + sOff, localScale + sOff, sCnt, 0, 1, ubBuf);
+            SyncFunc<HardEvent::MTE3_S>();
+            DataSyncBarrier<MemDsbT::ALL>();
+            for (uint32_t line = worker; line < GetBlockNum(); line += weightWorkers) {
+                WriteGmByPassDCache(replica.Line(matrix, slot, line), readyStripes);
+            }
+            DataSyncBarrier<MemDsbT::ALL>();
+            continue;
+        }
+        // Task 5 note: backward node-shared W1_T/W2_T pull cannot safely resolve a
+        // node leader's replica weight buffers via aclshmem_ptr because a.w1b/a.s1b/
+        // a.w2b/a.s2b are caller-provided non-symmetric torch::Tensor inputs (only the
+        // owner's home weights in replica.desc[kSymW1..kSymS2] are SHMEM-symmetric).
+        // Cleanly fall back to direct cross-node UDMA GET capped at
+        // kBackwardMaxQpsPerOwnerNode = 4 QPs per owner per rank.
+        const bool multiNode = (a.ranksPerNode > 1U && a.world > a.ranksPerNode);
+        const uint32_t cap = BackwardReplicaOwnerCap(a, weightWorkers);
+        const uint32_t firstW = (owner * cap) % weightWorkers;
+        uint32_t activeWorker = 0U, activeWorkers = 1U;
+        if (!BackwardReplicaWorkerActive(a, owner, worker, weightWorkers, activeWorker, activeWorkers)) continue;
+        for (uint32_t row = 0; row < rows; row += 256U) {
+            MegaMoeTrainTimerPassiveScope transfer(timer, matrix ? MegaMoeTrainTimer::AIV_REPLICA_W2
+                                                                 : MegaMoeTrainTimer::AIV_REPLICA_W1,
+                                                   slot, row, 256, qp, 256, 256, depth, depth, 0x4721U, owner);
+            aclshmemx_submit_state_t batch{};
+            const auto get = [&](GM_ADDR dst, GM_ADDR src, uint32_t bytes, bool submit) __aicore__ {
+                const auto s = MegaMoeTrainW8A8::WeightedUdmaSlice(
+                    bytes, activeWorker, activeWorkers, firstW, weightWorkers, GetBlockNum(), multiNode);
+                if (submit) {
+                    aclshmemx_udma_qp_get_nbi<uint8_t>(dst + s.offset, src + s.offset, scratch, s.bytes, owner, qp,
+                                                       EVENT_ID7, aclshmemx_submit_t(batch));
+                } else {
+                    aclshmemx_udma_qp_get_nbi<uint8_t>(dst + s.offset, src + s.offset, scratch, s.bytes, owner, qp,
+                                                       EVENT_ID7, aclshmemx_defer_t(batch));
+                }
+            };
+            const uint64_t off = uint64_t(row) * depth;
+            get(dstBaseData + dstOffset + off, source.data + off, 256U * depth, false);
+            get(dstBaseScale + (dstOffset + off) / 32U, source.scale + off / 32U, 8U * depth, true);
+        }
+        if (owner < 64U) peerMaskLo |= (1ULL << owner);
+        else peerMaskHi |= (1ULL << (owner - 64U));
+    }
+    PipeBarrier<PIPE_ALL>();
+}
+
+DEEPEP_MEGAMOE_FLEX_STAGE
+__aicore__ inline void SubmitTwoLevelWeightGet(
+    const TrainParams& a, const MegaMoeBalance::MxReplica& replica,
+    const MegaMoeBalance::GradientTiles& gt, MegaMoeTrainTimerDevice* timer,
+    uint32_t matrix, uint32_t repMask, uint32_t weightWorkers, uint32_t cap)
+{
+    using namespace MegaMoeBalance;
+    if (!repMask || !cap) return;
+    const uint32_t worker = GetBlockIdx() / 2U;
+    if (worker >= weightWorkers) return;
+    const uint32_t home = static_cast<uint32_t>(replica.desc[kHomeExperts]);
+    const uint32_t slots = static_cast<uint32_t>(replica.desc[kPhysicalExperts]);
+    const uint32_t depth = matrix ? a.hidden : 2U * a.ffn;
+    const uint32_t rows = matrix ? a.ffn : a.hidden;
+    const uint64_t plane = uint64_t(rows) * depth;
+    const uint64_t stageOff = matrix ? 0ULL : TwoLevelW2StageBytes(a);
+    const uint32_t qp = GetBlockNum() + worker;
+    PipeBarrier<PIPE_ALL>();
+    LocalTensor<uint8_t> wqe{TPosition::VECIN, 0, 512};
+    auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr());
+    for (uint32_t slot = home; slot < slots; ++slot) {
+        if (!(repMask & (1U << (slot - home)))) continue;
+        const int32_t expert = ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(a.balanceMap) +
+                                                  uint64_t(a.rank) * slots + slot);
+        if (expert < 0) continue;
+        const uint32_t owner = static_cast<uint32_t>(expert) / home;
+        if (matrix == 1U && worker == 0U) {
+            WriteGmByPassDCache(TwoLevelActiveFlag(gt, a.rank, slot), a.balanceEpoch);
+            DataSyncBarrier<MemDsbT::ALL>();
+        }
+        const uint32_t firstW = (owner * cap) % weightWorkers;
+        const uint32_t activeWorker = (worker + weightWorkers - firstW) % weightWorkers;
+        if (activeWorker >= cap) continue;
+        const auto source = replica.WeightSource(matrix, static_cast<uint32_t>(expert), plane);
+        GM_ADDR dstStage = gt.Partial(a.rank, slot, 0U) + stageOff;
+        for (uint32_t row = 0U; row < rows; row += 256U) {
+            MegaMoeTrainTimerPassiveScope transfer(timer, matrix ? MegaMoeTrainTimer::AIV_REPLICA_W2
+                                                                 : MegaMoeTrainTimer::AIV_REPLICA_W1,
+                                                   slot, row, 256, qp, 256, 256, depth, depth, 0x4723U, owner);
+            aclshmemx_submit_state_t batch{};
+            const auto get = [&](GM_ADDR dst, GM_ADDR src, uint32_t bytes, bool submit) __aicore__ {
+                const auto s = MegaMoeTrainW8A8::WeightedUdmaSlice(
+                    bytes, activeWorker, cap, firstW, weightWorkers, GetBlockNum(), true);
+                if (submit) {
+                    aclshmemx_udma_qp_get_nbi<uint8_t>(dst + s.offset, src + s.offset, scratch, s.bytes, owner, qp,
+                                                       EVENT_ID7, aclshmemx_submit_t(batch));
+                } else {
+                    aclshmemx_udma_qp_get_nbi<uint8_t>(dst + s.offset, src + s.offset, scratch, s.bytes, owner, qp,
+                                                       EVENT_ID7, aclshmemx_defer_t(batch));
+                }
+            };
+            const uint64_t off = uint64_t(row) * depth;
+            get(dstStage + off, source.data + off, 256U * depth, false);
+            get(dstStage + plane + off / 32U, source.scale + off / 32U, 8U * depth, true);
+        }
+    }
+    PipeBarrier<PIPE_ALL>();
+}
+
+DEEPEP_MEGAMOE_FLEX_STAGE
+__aicore__ inline void RetireTwoLevelWeightGet(
+    const TrainParams& a, const MegaMoeBalance::MxReplica& replica,
+    const MegaMoeBalance::GradientTiles& gt, MegaMoeTrainTimerDevice* timer,
+    uint32_t matrix, uint32_t repMask, uint32_t weightWorkers, uint32_t cap)
+{
+    using namespace MegaMoeBalance;
+    if (!repMask || !cap) return;
+    const uint32_t worker = GetBlockIdx() / 2U;
+    if (worker >= weightWorkers) return;
+    const uint32_t home = static_cast<uint32_t>(replica.desc[kHomeExperts]);
+    const uint32_t slots = static_cast<uint32_t>(replica.desc[kPhysicalExperts]);
+    const uint32_t qp = GetBlockNum() + worker;
+    MegaMoeTrainTimerPassiveScope scope(timer, matrix ? MegaMoeTrainTimer::AIV_REPLICA_W2
+                                                      : MegaMoeTrainTimer::AIV_REPLICA_W1,
+                                        0, 0, 1, qp, 0, 0, 0, 0, 0x4724U);
+    for (uint32_t slot = home; slot < slots; ++slot) {
+        if (!(repMask & (1U << (slot - home)))) continue;
+        const int32_t expert = ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(a.balanceMap) +
+                                                  uint64_t(a.rank) * slots + slot);
+        if (expert < 0) continue;
+        const uint32_t owner = static_cast<uint32_t>(expert) / home;
+        const uint32_t firstW = (owner * cap) % weightWorkers;
+        const uint32_t activeWorker = (worker + weightWorkers - firstW) % weightWorkers;
+        if (activeWorker >= cap) continue;
+        aclshmemx_udma_qp_quiet(static_cast<int>(owner), qp);
+        DataSyncBarrier<MemDsbT::ALL>();
+        __gm__ uint64_t* readyFlag = matrix ? TwoLevelW2ReadyFlag(gt, a.rank, slot, activeWorker)
+                                            : TwoLevelW1ReadyFlag(gt, a.rank, slot, activeWorker);
+        WriteGmByPassDCache(readyFlag, a.balanceEpoch);
+        DataSyncBarrier<MemDsbT::ALL>();
+    }
+}
+
+DEEPEP_MEGAMOE_FLEX_STAGE
+__aicore__ inline void FinishTwoLevelWeightCopy(
+    const TrainParams& a, const MegaMoeBalance::MxReplica& replica,
+    const MegaMoeBalance::GradientTiles& gt, uint32_t matrix, uint32_t allMask,
+    uint32_t cap, uint32_t worker, uint32_t workers)
+{
+    using namespace MegaMoeBalance;
+    if (!allMask || !cap) return;
+    const uint32_t home = static_cast<uint32_t>(replica.desc[kHomeExperts]);
+    const uint32_t slots = static_cast<uint32_t>(replica.desc[kPhysicalExperts]);
+    for (uint32_t s = home; s < slots; ++s) {
+        if (!(allMask & (1U << (s - home)))) continue;
+        TwoLevelWeightGroup grp{};
+        if (!FindTwoLevelWeightGroup(a, replica, gt, s, grp)) continue;
+        for (uint32_t c = 0U; c < cap; ++c) {
+            __gm__ uint64_t* fl = matrix ? TwoLevelW2ReadyFlag(gt, grp.repRank, grp.repSlot, c)
+                                         : TwoLevelW1ReadyFlag(gt, grp.repRank, grp.repSlot, c);
+            while (ReadGmByPassDCache(fl) != a.balanceEpoch) {
+                const uint64_t t0 = GetSystemCycle();
+                while (GetSystemCycle() - t0 < 64ULL) {}
+            }
+        }
+        DataSyncBarrier<MemDsbT::ALL>();
+        CopyTwoLevelWeightSlice(a, replica, gt, matrix, s, grp, worker, workers);
+        if (matrix == 0U && worker == 0U) {
+            const uint32_t rW1 = a.hidden / 256U;
+            const uint32_t rW2 = a.ffn / 256U;
+            while (!replica.AllStripesReady(0U, s, rW1) || !replica.AllStripesReady(1U, s, rW2)) {
+                const uint64_t t0 = GetSystemCycle();
+                while (GetSystemCycle() - t0 < 64ULL) {}
+            }
+            DataSyncBarrier<MemDsbT::ALL>();
+            WriteGmByPassDCache(TwoLevelSibDoneFlag(gt, grp.repRank, grp.repSlot, grp.myIdx), a.balanceEpoch);
+            DataSyncBarrier<MemDsbT::ALL>();
+        }
+    }
+}
+
+DEEPEP_MEGAMOE_FLEX_STAGE
+__aicore__ inline void RetireBackwardReplicaGetImpl(
+    const TrainParams& a, const MegaMoeBalance::MxReplica& replica,
+    MegaMoeTrainTimerDevice* timer, uint32_t w1MteSlots,
+    uint32_t matrix, uint32_t weightWorkers,
+    uint64_t& peerMaskLo, uint64_t& peerMaskHi,
+    bool chainW1, uint64_t& chainedW1Lo, uint64_t& chainedW1Hi,
+    uint64_t& w1PeersLo, uint64_t& w1PeersHi,
+    uint32_t skipSlotsMask = 0U)
+{
+    const bool hasPeers = (peerMaskLo != 0ULL || peerMaskHi != 0ULL);
+    if (!hasPeers) return;
+    const uint32_t worker = GetBlockIdx() / 2U;
+    if (worker >= weightWorkers) return;
+    const uint32_t qp = GetBlockNum() + worker;
+    const auto retireWord = [&](uint64_t& mask, uint32_t basePeer) __aicore__ {
+        while (mask != 0ULL) {
+            const uint32_t peer = basePeer + static_cast<uint32_t>(__builtin_ctzll(mask));
+            aclshmemx_udma_qp_quiet(static_cast<int>(peer), qp);
+            DataSyncBarrier<MemDsbT::ALL>();
+            PublishBackwardReplicaPeerLines(a, replica, w1MteSlots, matrix, peer, weightWorkers, skipSlotsMask);
+            DataSyncBarrier<MemDsbT::ALL>();
+            if (chainW1) {
+                SubmitBackwardReplicaGetHelper(a, replica, timer, w1MteSlots,
+                                               0U, peer, weightWorkers,
+                                               0ULL, 0ULL, w1PeersLo, w1PeersHi, skipSlotsMask);
+                if (peer < 64U) chainedW1Lo |= (1ULL << peer);
+                else chainedW1Hi |= (1ULL << (peer - 64U));
+            }
+            mask &= mask - 1ULL;
+        }
+    };
+    MegaMoeTrainTimerPassiveScope scope(timer, matrix ? MegaMoeTrainTimer::AIV_REPLICA_W2
+                                                      : MegaMoeTrainTimer::AIV_REPLICA_W1,
+                                        0, 0, 1, qp, 0, 0, 0, 0, 0x4722U);
+    retireWord(peerMaskLo, 0U);
+    retireWord(peerMaskHi, 64U);
+}
+
 __aicore__ inline uint32_t FusedTrain::BackwardReplicaWeightWorkers(bool w2Only)
 {
     if (!a.balanceMap || !replica_.desc || replica_.OwnerPush() ||
@@ -2831,22 +3950,30 @@ __aicore__ inline uint32_t FusedTrain::BackwardReplicaWeightWorkers(bool w2Only)
     // W1.T uses a 32-bit per-slot MTE fallback mask. Wider EP2/4 layouts
     // may still use W2.T GET, which has no such mask.
     if (slots > 32U) return 0U;
-    // Keep at most one W1.T GET stream per owner while ReplaySourceRows is active.
-    // Later slots on the same link use PullW1Chunk during dHp waits.
-    // Physical slot order is also the AIC's visit order for guest experts.
-    uint64_t seenOwnerLo = 0ULL;
-    uint64_t seenOwnerHi = 0ULL;
-    for (uint32_t slot = home; slot < phys; ++slot) {
-        const int32_t expert = I32(a.balanceMap, uint64_t(a.rank) * phys + slot);
-        if (expert < 0) continue;
-        const uint32_t owner = static_cast<uint32_t>(expert) / home;
-        const uint64_t bit = 1ULL << (owner & 63U);
-        if ((owner < 64U ? seenOwnerLo : seenOwnerHi) & bit) {
-            if (!readyGrad_ || !(a.backwardTransportFlags & kMixedW1Pull)) return 0U;
-            w1MteSlots_ |= 1U << (slot - home);
+    // On multi-node runs with sufficient SQ budget, keep same-owner duplicate
+    // replica slots on the capped per-owner UDMA GET window instead of routing
+    // them to cross-node MTE PullW1Chunk.
+    const bool multiNode = (a.ranksPerNode > 1U && a.world > a.ranksPerNode);
+    const bool keepSameOwnerOnUdma =
+        multiNode && (2ULL * uint64_t(slots) * wqesPerSlot < shm::UDMA_SQ_BASKBLK_CNT / 4U);
+    if (!keepSameOwnerOnUdma) {
+        // Keep at most one W1.T GET stream per owner while ReplaySourceRows is active.
+        // Later slots on the same link use PullW1Chunk during dHp waits.
+        // Physical slot order is also the AIC's visit order for guest experts.
+        uint64_t seenOwnerLo = 0ULL;
+        uint64_t seenOwnerHi = 0ULL;
+        for (uint32_t slot = home; slot < phys; ++slot) {
+            const int32_t expert = I32(a.balanceMap, uint64_t(a.rank) * phys + slot);
+            if (expert < 0) continue;
+            const uint32_t owner = static_cast<uint32_t>(expert) / home;
+            const uint64_t bit = 1ULL << (owner & 63U);
+            if ((owner < 64U ? seenOwnerLo : seenOwnerHi) & bit) {
+                if (!readyGrad_ || !(a.backwardTransportFlags & kMixedW1Pull)) return 0U;
+                w1MteSlots_ |= 1U << (slot - home);
+            }
+            if (owner < 64U) seenOwnerLo |= bit;
+            else seenOwnerHi |= bit;
         }
-        if (owner < 64U) seenOwnerLo |= bit;
-        else seenOwnerHi |= bit;
     }
     const uint32_t spare = totalQps - blockNum;
     return spare < blockNum ? spare : blockNum;
@@ -2855,108 +3982,172 @@ __aicore__ inline uint32_t FusedTrain::BackwardReplicaWeightWorkers(bool w2Only)
 __aicore__ inline void FusedTrain::SubmitBackwardReplicaGet(uint32_t matrix, uint32_t weightWorkers,
                                                             uint64_t& peerMaskLo, uint64_t& peerMaskHi)
 {
-    using namespace MegaMoeBalance;
-    const uint32_t worker = VCore() / 2U;
-    if (worker >= weightWorkers) return;
-    const uint32_t home = static_cast<uint32_t>(replica_.desc[kHomeExperts]);
-    const uint32_t slots = static_cast<uint32_t>(replica_.desc[kPhysicalExperts]);
-    const uint32_t depth = matrix ? a.hidden : 2U * a.ffn;
-    const uint32_t rows = matrix ? a.ffn : a.hidden;
-    const uint64_t plane = uint64_t(rows) * depth;
-    const uint32_t qp = GetBlockNum() + worker;
-    GM_ADDR dstBaseData = Addr(matrix ? a.w2b : a.w1b);
-    GM_ADDR dstBaseScale = Addr(matrix ? a.s2b : a.s1b);
-    PipeBarrier<PIPE_ALL>();
-    LocalTensor<uint8_t> wqe{TPosition::VECIN, 0, 512};
-    auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr());
-    for (uint32_t slot = home; slot < slots; ++slot) {
-        if (!matrix && (w1MteSlots_ & (1U << (slot - home)))) continue;
-        const int32_t expert = I32(a.balanceMap, uint64_t(a.rank) * slots + slot);
-        if (expert < 0) continue;
-        const uint32_t owner = static_cast<uint32_t>(expert) / home;
-        const uint32_t activeWorker = worker, activeWorkers = weightWorkers;
-        const auto source = replica_.WeightSource(matrix, static_cast<uint32_t>(expert), plane);
-        const uint64_t dstOffset = uint64_t(slot - replica_.weightSlotBase) * plane;
-        if (owner == a.rank) {
-            GM_ADDR localData = reinterpret_cast<GM_ADDR>(aclshmem_ptr(source.data, static_cast<int>(owner)));
-            GM_ADDR localScale = reinterpret_cast<GM_ADDR>(aclshmem_ptr(source.scale, static_cast<int>(owner)));
-            LocalTensor<uint8_t> ubBuf{TPosition::VECIN, 1024U, 32U * 1024U};
-            const uint32_t dataBlocks = static_cast<uint32_t>(plane / 32U);
-            const uint32_t dBase = dataBlocks / weightWorkers, dExtra = dataBlocks % weightWorkers;
-            const uint64_t dOff = (uint64_t(worker) * dBase + (worker < dExtra ? worker : dExtra)) * 32U;
-            const uint64_t dCnt = (dBase + uint32_t(worker < dExtra)) * 32U;
-            if (dCnt) MegaMoeImpl::CopyContiguous(dstBaseData + dstOffset + dOff, localData + dOff, dCnt, 0, 1, ubBuf);
-            const uint32_t sBlocks = static_cast<uint32_t>(plane / 1024U);
-            const uint32_t sBase = sBlocks / weightWorkers, sExtra = sBlocks % weightWorkers;
-            const uint64_t sOff = (uint64_t(worker) * sBase + (worker < sExtra ? worker : sExtra)) * 32U;
-            const uint64_t sCnt = (sBase + uint32_t(worker < sExtra)) * 32U;
-            if (sCnt) MegaMoeImpl::CopyContiguous(dstBaseScale + dstOffset / 32U + sOff, localScale + sOff, sCnt, 0, 1, ubBuf);
-            continue;
-        }
-        for (uint32_t row = 0; row < rows; row += 256U) {
-            MegaMoeTrainTimerPassiveScope transfer(timer_, matrix ? MegaMoeTrainTimer::AIV_REPLICA_W2
-                                                                  : MegaMoeTrainTimer::AIV_REPLICA_W1,
-                                                   slot, row, 256, qp, 256, 256, depth, depth, 0x4721U, owner);
-            aclshmemx_submit_state_t batch{};
-            const auto get = [&](GM_ADDR dst, GM_ADDR src, uint32_t bytes, bool submit) __aicore__ {
-                const uint32_t blocks = bytes / 32U;
-                const uint32_t base = blocks / activeWorkers, extra = blocks % activeWorkers;
-                const uint32_t off = (activeWorker * base + (activeWorker < extra ? activeWorker : extra)) * 32U;
-                const uint32_t cnt = (base + uint32_t(activeWorker < extra)) * 32U;
-                if (submit) {
-                    aclshmemx_udma_qp_get_nbi<uint8_t>(dst + off, src + off, scratch, cnt, owner, qp,
-                                                       EVENT_ID7, aclshmemx_submit_t(batch));
-                } else {
-                    aclshmemx_udma_qp_get_nbi<uint8_t>(dst + off, src + off, scratch, cnt, owner, qp,
-                                                       EVENT_ID7, aclshmemx_defer_t(batch));
-                }
-            };
-            const uint64_t off = uint64_t(row) * depth;
-            get(dstBaseData + dstOffset + off, source.data + off, 256U * depth, false);
-            get(dstBaseScale + (dstOffset + off) / 32U, source.scale + off / 32U, 8U * depth, true);
-        }
-        if (owner < 64U) peerMaskLo |= (1ULL << owner);
-        else peerMaskHi |= (1ULL << (owner - 64U));
-    }
-    PipeBarrier<PIPE_ALL>();
+    SubmitBackwardReplicaGetHelper(a, replica_, timer_, w1MteSlots_,
+                                   matrix, UINT32_MAX, weightWorkers,
+                                   0ULL, 0ULL, peerMaskLo, peerMaskHi);
 }
 
 __aicore__ inline void FusedTrain::RetireBackwardReplicaGet(uint32_t matrix, uint32_t weightWorkers,
                                                             uint64_t& peerMaskLo, uint64_t& peerMaskHi)
 {
-    const bool hasPeers = (peerMaskLo != 0ULL || peerMaskHi != 0ULL);
-    if (!hasPeers) return;
-    using namespace MegaMoeBalance;
-    const uint32_t worker = VCore() / 2U;
-    if (worker >= weightWorkers) return;
-    if (hasPeers) {
-        const uint32_t qp = GetBlockNum() + worker;
-        const auto retireWord = [&](uint64_t& mask, uint32_t basePeer) __aicore__ {
-            while (mask != 0ULL) {
-                const uint32_t peer = basePeer + static_cast<uint32_t>(__builtin_ctzll(mask));
-                aclshmemx_udma_qp_quiet(static_cast<int>(peer), qp);
-                mask &= mask - 1ULL;
+    uint64_t unusedChainedLo = 0ULL, unusedChainedHi = 0ULL;
+    uint64_t unusedW1Lo = 0ULL, unusedW1Hi = 0ULL;
+    RetireBackwardReplicaGetImpl(a, replica_, timer_, w1MteSlots_,
+                                 matrix, weightWorkers, peerMaskLo, peerMaskHi,
+                                 false, unusedChainedLo, unusedChainedHi,
+                                 unusedW1Lo, unusedW1Hi);
+}
+#endif
+
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+DEEPEP_MEGAMOE_FLEX_STAGE
+__aicore__ inline void RunOwnerNodeHelperImpl(
+    const TrainParams& a,
+    const PeerLayout& peer,
+    const MegaMoeBalance::GradientTiles& gradientTiles_,
+    MegaMoeBalance::GradientTiles::OwnerDrain& drain,
+    uint32_t perWorkerCap,
+    uint32_t udmaQp)
+{
+    const uint32_t vCore = GetBlockIdx();
+    const uint32_t vCores = GetBlockNum() * 2U;
+    const auto peerPtr = [&](uint32_t rankId, uint64_t off) __aicore__ -> GM_ADDR {
+        return reinterpret_cast<GM_ADDR>(
+            ReadGmByPassDCache(reinterpret_cast<__gm__ uint64_t*>(a.peers) + rankId) + off);
+    };
+    AscendC::SyncAll<true>();
+    for (uint32_t i = vCore; i < MegaMoeBalance::kNodeHelperXqLinesEnd; i += vCores) {
+        WriteGmByPassDCache(
+            reinterpret_cast<__gm__ uint64_t*>(peerPtr(a.rank, peer.xq + uint64_t(i) * 64ULL)),
+            uint64_t{0});
+    }
+    DataSyncBarrier<MemDsbT::ALL>();
+    AscendC::SyncAll<true>();
+    if (vCore == 0U) {
+        const uint32_t rpn = a.ranksPerNode;
+        const uint32_t nodeBegin = (a.rank / rpn) * rpn;
+        const uint32_t nodeEnd = (nodeBegin + rpn < a.world) ? (nodeBegin + rpn) : a.world;
+        uint32_t owners[MegaMoeBalance::kMaxNodeSibs]{};
+        uint32_t ownerCount = 0U;
+        uint32_t myOrdinal = 0U;
+        for (uint32_t p = nodeBegin; p < nodeEnd; ++p) {
+            if (p == a.rank) continue;
+            if (peerPtr(p, 0ULL) == nullptr) continue;
+            __gm__ uint64_t* pBase = reinterpret_cast<__gm__ uint64_t*>(peerPtr(p, peer.ownerNode));
+            const uint64_t st =
+                ReadGmByPassDCache(pBase + MegaMoeBalance::kNodeOwnerStateLine * MegaMoeBalance::kEpochLineWords);
+            if ((st & 3ULL) != MegaMoeBalance::kNodeStateClosed) {
+                if (ownerCount < MegaMoeBalance::kMaxNodeSibs) owners[ownerCount++] = p;
+            } else if (p < a.rank) {
+                ++myOrdinal;
             }
-        };
-        MegaMoeTrainTimerPassiveScope timer(timer_, matrix ? MegaMoeTrainTimer::AIV_REPLICA_W2
-                                                           : MegaMoeTrainTimer::AIV_REPLICA_W1,
-                                            0, 0, 1, qp, 0, 0, 0, 0, 0x4722U);
-        retireWord(peerMaskLo, 0U);
-        retireWord(peerMaskHi, 64U);
-    }
-    DataSyncBarrier<MemDsbT::ALL>();
-    const uint32_t home = static_cast<uint32_t>(replica_.desc[kHomeExperts]);
-    const uint32_t slots = static_cast<uint32_t>(replica_.desc[kPhysicalExperts]);
-    const int32_t readyStripes = static_cast<int32_t>((matrix ? a.ffn : a.hidden) / 256U);
-    for (uint32_t slot = home; slot < slots; ++slot) {
-        // Never publish a later slot's MTE stripes on retirement of the first GET.
-        if (!matrix && (w1MteSlots_ & (1U << (slot - home)))) continue;
-        if (I32(a.balanceMap, uint64_t(a.rank) * slots + slot) < 0) continue;
-        for (uint32_t line = worker; line < GetBlockNum(); line += weightWorkers) {
-            WriteGmByPassDCache(replica_.Line(matrix, slot, line), readyStripes);
         }
+        uint64_t bcastVal = 0ULL;
+        if (ownerCount > 0U) {
+            uint32_t chosen = owners[myOrdinal % ownerCount];
+            __gm__ uint64_t* oBase = reinterpret_cast<__gm__ uint64_t*>(peerPtr(chosen, peer.ownerNode));
+            __gm__ uint64_t* oStatePtr = oBase + MegaMoeBalance::kNodeOwnerStateLine * MegaMoeBalance::kEpochLineWords;
+            uint64_t st = 0ULL;
+            while ((st = ReadGmByPassDCache(oStatePtr)) == MegaMoeBalance::kNodeStateInit) {}
+            if ((st & 3ULL) == MegaMoeBalance::kNodeStateClosed) {
+                for (uint32_t attempt = 1U; attempt < ownerCount; ++attempt) {
+                    const uint32_t cand = owners[(myOrdinal + attempt) % ownerCount];
+                    __gm__ uint64_t* cBase = reinterpret_cast<__gm__ uint64_t*>(peerPtr(cand, peer.ownerNode));
+                    __gm__ uint64_t* cStatePtr =
+                        cBase + MegaMoeBalance::kNodeOwnerStateLine * MegaMoeBalance::kEpochLineWords;
+                    uint64_t cSt = 0ULL;
+                    while ((cSt = ReadGmByPassDCache(cStatePtr)) == MegaMoeBalance::kNodeStateInit) {}
+                    if ((cSt & 3ULL) == MegaMoeBalance::kNodeStateOpen) {
+                        chosen = cand;
+                        oBase = cBase;
+                        st = cSt;
+                        break;
+                    }
+                }
+            }
+            if ((st & 3ULL) == MegaMoeBalance::kNodeStateOpen) {
+                const uint32_t lh = a.rank - nodeBegin;
+                WriteGmByPassDCache(
+                    oBase + (MegaMoeBalance::kNodeHelperArrivedBase + lh) * MegaMoeBalance::kEpochLineWords,
+                    uint64_t{1});
+                DataSyncBarrier<MemDsbT::ALL>();
+                bcastVal = (1ULL << 32U) | (st & ~3ULL) | uint64_t(chosen);
+            }
+        }
+        WriteGmByPassDCache(
+            reinterpret_cast<__gm__ uint64_t*>(
+                peerPtr(a.rank, peer.xq + uint64_t(MegaMoeBalance::kNodeHelperBroadcastLine) * 64ULL)),
+            bcastVal);
+        DataSyncBarrier<MemDsbT::ALL>();
     }
-    DataSyncBarrier<MemDsbT::ALL>();
+    AscendC::SyncAll<true>();
+    const uint64_t bcast = ReadGmByPassDCache(reinterpret_cast<__gm__ uint64_t*>(
+        peerPtr(a.rank, peer.xq + uint64_t(MegaMoeBalance::kNodeHelperBroadcastLine) * 64ULL)));
+    if (((bcast >> 32U) & 1ULL) == 0ULL || (vCore & 1U) == 0U) return;
+
+    const uint32_t worker = vCore / 2U;
+    const uint32_t workers = GetBlockNum();
+    const uint32_t ownerRank = static_cast<uint32_t>(bcast & 0xFFU);
+    MegaMoeBalance::GradientTiles ownerGt = gradientTiles_;
+    ownerGt.rank = ownerRank;
+    ownerGt.weightedOwnerDrain = ((bcast >> 8U) & 1ULL) != 0ULL;
+    ownerGt.balanceOwner = ((bcast >> 9U) & 1ULL) != 0ULL;
+    __gm__ uint64_t* oBase = reinterpret_cast<__gm__ uint64_t*>(peerPtr(ownerRank, peer.ownerNode));
+    const uint64_t homeInfo =
+        ReadGmByPassDCache(oBase + MegaMoeBalance::kNodeOwnerHomeMaskLine * MegaMoeBalance::kEpochLineWords);
+    if ((homeInfo >> 32U) & 1ULL) {
+        ownerGt.LoadHomeMask();
+    } else {
+        ownerGt.sharedHomes.bits[0] = static_cast<uint32_t>(homeInfo & 0xFFFFFFFFULL);
+        ownerGt.indexedGuests = UINT32_MAX;
+    }
+    const auto layout = MegaMoeBalance::WindowLayout::W8A8(
+        ownerGt.world, ownerGt.hidden, ownerGt.ffn, ownerGt.home, ownerGt.slots - ownerGt.home);
+    drain.table.ids.Init(gradientTiles_.regions[a.rank], layout, worker);
+    ownerGt.Collect(drain.table);
+    drain.epoch = ownerGt.Epoch();
+    ownerGt.QueueHomes(drain, worker, workers, reinterpret_cast<GM_ADDR>(a.dw1), reinterpret_cast<GM_ADDR>(a.dw2),
+                       true, MegaMoeBalance::GradientTiles::DrainPart::All, 0U);
+    ownerGt.BindAssistUdma(reinterpret_cast<GM_ADDR>(a.ownerDwScratch), worker, workers,
+                           MegaMoeBalance::GradientTiles::kOwnerWeightLanes, udmaQp);
+
+    __gm__ uint64_t* offerLine = reinterpret_cast<__gm__ uint64_t*>(
+        peerPtr(a.rank, peer.xq + uint64_t(MegaMoeBalance::kNodeHelperOfferBase + worker) * 64ULL));
+    __gm__ uint64_t* workerStateLine =
+        oBase + (MegaMoeBalance::kNodeWorkerStateBase + worker) * MegaMoeBalance::kEpochLineWords;
+    __gm__ uint64_t* doneLine = reinterpret_cast<__gm__ uint64_t*>(
+        peerPtr(a.rank, peer.xq + uint64_t(MegaMoeBalance::kNodeHelperDoneBase + worker) * 64ULL));
+    GM_ADDR dstResultBase = peerPtr(a.rank, peer.result);
+    GM_ADDR peersTable = reinterpret_cast<GM_ADDR>(a.peers);
+    uint64_t prevOffer = 0ULL;
+    for (;;) {
+        uint64_t offer = 0ULL;
+        do {
+            offer = ReadGmByPassDCache(offerLine);
+            if (offer != prevOffer) break;
+        } while (ReadGmByPassDCache(workerStateLine) != MegaMoeBalance::kNodeStateClosed);
+        if (offer == prevOffer || offer == MegaMoeBalance::kNodeOfferSkip ||
+            (offer & MegaMoeBalance::kNodeOfferWorkBit) == 0ULL) {
+            break;
+        }
+        const uint32_t round = static_cast<uint32_t>((offer >> 54U) & 0x1FFU);
+        const uint32_t numPairs = static_cast<uint32_t>((offer >> 40U) & 0x3FFFU);
+        const uint32_t bufSlotBase = static_cast<uint32_t>((offer >> 20U) & 0xFFFFFU);
+        const uint32_t totalTiles = static_cast<uint32_t>(offer & 0xFFFFFU);
+        if (totalTiles == 0U || totalTiles > perWorkerCap) break;
+        const uint32_t pairs = numPairs <= 14U ? numPairs : 14U;
+        uint64_t words[7]{};
+        const uint32_t wordCount = (pairs + 1U) >> 1U;
+        for (uint32_t wi = 0U; wi < wordCount; ++wi) {
+            words[wi] = ReadGmByPassDCache(offerLine + 1U + wi);
+        }
+        ownerGt.PullOwnerNodeBatch(drain, a.rank, workers, udmaQp, pairs, bufSlotBase, words,
+                                   dstResultBase, peersTable);
+        DataSyncBarrier<MemDsbT::ALL>();
+        WriteGmByPassDCache(doneLine, uint64_t(round));
+        DataSyncBarrier<MemDsbT::ALL>();
+        prevOffer = offer;
+    }
 }
 #endif
 
@@ -2970,6 +4161,10 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
     InitExpertOffsetCache();
     const bool shared = MegaMoeFlexTrain::kOnly || a.shared.f != 0;
     bool snapshotHomes = false;
+    const bool replayByExpert = MegaMoeFlexTrain::kOnly || ((shared || HasRoutedFlexReplay()) && UsesWaveBackwardParams(a) && a.replaySourceX);
+    const bool splitReplicaWeights =
+        a.balanceMap && replayByExpert && (UsesReplicaSchedule() || PeerwiseSourceReady());
+    bool twoLevelWeightsGlobal = false;
     if (a.balanceMap) {
         GM_ADDR windows[MegaMoeBalance::kMaxWorld];
         const bool localRegionOnly = g_coreType == AIC;
@@ -3017,8 +4212,46 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         gradientTiles_.singleRemoteBf16 = (a.backwardTransportFlags & kOwnerSum) != 0;
         gradientTiles_.ownerPrefetch = (a.backwardTransportFlags & kOwnerPrefetch) != 0;
         gradientTiles_.reuseAssistContributors = (a.backwardTransportFlags & kReuseOwnerList) != 0;
+        gradientTiles_.preReduceNodeRanks =
+            (a.ranksPerNode > 1U && a.world > a.ranksPerNode &&
+             gradientTiles_.fp32 && gradientTiles_.packedPartials)
+                ? a.ranksPerNode
+                : 0U;
+#if defined(DEEPEP_MEGAMOE_UDMA)
+        gradientTiles_.tsRsgEnabled =
+            (a.backwardTransportFlags & kOwnerGetMask) != 0U && a.ownerDwScratch != 0ULL &&
+            gradientTiles_.preReduceNodeRanks > 1U && gradientTiles_.prefetchRemote;
+#else
+        gradientTiles_.tsRsgEnabled = false;
+#endif
+        twoLevelWeightRepMask_ = 0U;
+        twoLevelWeightReleasedMask_ = 0U;
+        twoLevelWeightsGlobal =
+            PeerwiseSourceReady() &&
+            TwoLevelWeightsGlobalEligible(a, replica_, gradientTiles_, splitReplicaWeights, replayByExpert,
+                                          readyGrad_);
+        if (twoLevelWeightsGlobal) {
+            const uint32_t homeS = static_cast<uint32_t>(replica_.desc[MegaMoeBalance::kHomeExperts]);
+            const uint32_t physS = static_cast<uint32_t>(replica_.desc[MegaMoeBalance::kPhysicalExperts]);
+            for (uint32_t slot = homeS; slot < physS; ++slot) {
+                TwoLevelWeightGroup grp{};
+                if (FindTwoLevelWeightGroup(a, replica_, gradientTiles_, slot, grp) && grp.myIdx == 0U) {
+                    twoLevelWeightRepMask_ |= (1U << (slot - homeS));
+                }
+            }
+        }
         if constexpr (g_coreType == AIV) {
             if (VCore() == 0) {
+                for (uint32_t slot = gradientTiles_.home; slot < gradientTiles_.slots; ++slot) {
+                    AscendC::WriteGmByPassDCache(TwoLevelActiveFlag(gradientTiles_, a.rank, slot), uint64_t{0});
+                }
+                if (gradientTiles_.preReduceNodeRanks != 0U && gradientTiles_.TsRsgActive() &&
+                    gradientTiles_.slots > gradientTiles_.home && gradientTiles_.regions[a.rank] != nullptr) {
+                    __gm__ uint64_t* base = TwoLevelFlagBase(gradientTiles_, a.rank, gradientTiles_.home);
+                    for (uint32_t i = 64U; i < 96U; ++i) {
+                        AscendC::WriteGmByPassDCache(base + i * MegaMoeBalance::kEpochLineWords, uint64_t{0});
+                    }
+                }
                 if (hasCachedOffsets_) {
                     if (snapshotHomes) gradientTiles_.PublishHomeMask(cachedOffsets_ + 1U, a.capacity, a.balanceEpoch);
                     else gradientTiles_.BeginCached(cachedOffsets_ + 1U, a.capacity, a.balanceEpoch);
@@ -3031,7 +4264,6 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             }
         }
     }
-    const bool replayByExpert = MegaMoeFlexTrain::kOnly || ((shared || HasRoutedFlexReplay()) && UsesWaveBackwardParams(a) && a.replaySourceX);
     if (a.balanceMap && replayByExpert && Begin(a.experts / 2) < Total()) firstBackwardExpert_ = a.experts / 2;
     const bool flexRecompute = FlexRecomputeParams(a);
     const bool replayBeforeDispatch = SaveMode() == kSaveNone && a.replaySourceX && (!a.balanceMap || flexRecompute);
@@ -3039,6 +4271,13 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
     const bool hasReplayFlags = shared || replayByExpert || (SaveMode() == kSaveNone && a.replaySourceX);
     const bool startRecomputeEarly = SaveMode() == kSaveNone && !shared && !replayAfterDispatch && !replayByExpert;
     if constexpr (g_coreType == AIV) {
+        if (a.peers != 0ULL && a.ranksPerNode > 1U && a.world > a.ranksPerNode &&
+            VCore() < MegaMoeBalance::kNodeOwnerLinesEnd && Peer(a.rank, 0ULL) != nullptr) {
+            AscendC::WriteGmByPassDCache(
+                reinterpret_cast<__gm__ uint64_t*>(
+                    Peer(a.rank, peer.ownerNode + uint64_t(VCore()) * 64ULL)),
+                uint64_t{0});
+        }
         const uint64_t flags = RowFlagCount() + uint64_t(a.experts) * (11 * VCores() + DzStripes());
         const uint64_t sharedCounters = a.balanceMap ? MegaMoeImpl::SharedBackwardWaveCounters(a.shared) : 0;
         Zero(a.pipeline, (flags + (hasReplayFlags ? 3 * GetBlockNum() : 0) + sharedCounters) * 64);
@@ -3050,6 +4289,40 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
     // The existing mixed-core fence joins the sole writer before any
     // AIC or AIV uses the local mask. No remote epoch wait is required.
     if (snapshotHomes) gradientTiles_.LoadHomeMask();
+    if constexpr (g_coreType == AIV) {
+        if (VCore() == 0U && a.peers != 0ULL && a.ranksPerNode > 1U && a.world > a.ranksPerNode &&
+            Peer(a.rank, 0ULL) != nullptr) {
+            const uint32_t ownerNodeNodesEarly = (a.world + a.ranksPerNode - 1U) / a.ranksPerNode;
+            const uint64_t peerResBytesEarly = peer.dp - peer.result;
+            const uint32_t peerResCapEarly = static_cast<uint32_t>(
+                peerResBytesEarly / (MegaMoeBalance::kGradTileM * MegaMoeBalance::kGradTileN * sizeof(float)));
+            const uint32_t perWCapEarly = GetBlockNum() ? (peerResCapEarly / GetBlockNum()) : 0U;
+            const bool wideEarly = a.experts > 2U * MegaMoeBalance::kMaxHomeExperts;
+            const bool canServeOwnerNode =
+                !wideEarly && a.balanceMap && ownerNodeNodesEarly >= 3U &&
+                gradientTiles_.TsRsgActive() && perWCapEarly > 0U && a.ownerDwScratch != 0ULL &&
+                gradientTiles_.slots > gradientTiles_.home && gradientTiles_.regions[a.rank] != nullptr &&
+                GetBlockNum() == 32U && OwnsDxCombine() == (VCore() % 2U == 1U) &&
+                gradientTiles_.sharedHomes.Any();
+            auto* nodeBase = reinterpret_cast<__gm__ uint64_t*>(Peer(a.rank, peer.ownerNode));
+            if (!canServeOwnerNode) {
+                AscendC::WriteGmByPassDCache(
+                    nodeBase + MegaMoeBalance::kNodeOwnerStateLine * MegaMoeBalance::kEpochLineWords,
+                    MegaMoeBalance::kNodeStateClosed);
+            } else {
+                const uint64_t homeInfo =
+                    uint64_t(gradientTiles_.sharedHomes.bits[0]) | (uint64_t(snapshotHomes ? 1U : 0U) << 32U);
+                AscendC::WriteGmByPassDCache(
+                    nodeBase + MegaMoeBalance::kNodeOwnerHomeMaskLine * MegaMoeBalance::kEpochLineWords,
+                    homeInfo);
+            }
+        }
+    }
+    if (MegaMoeTrainW8A8::ShouldDisableBalancedSplitDy(a, gradientTiles_.sharedHomes.Any())) {
+        splitDy_.single = UINT32_MAX;
+        splitDy_.all = false;
+        SelectHotExpert();
+    }
     InitHomeOrder();
     if constexpr (g_coreType == AIV) {
         if (startRecomputeEarly) VectorPublish();
@@ -3062,8 +4335,6 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         } else {
             RankFence(0);
         }
-        const bool splitReplicaWeights =
-            a.balanceMap && replayByExpert && (UsesReplicaSchedule() || PeerwiseSourceReady());
         const auto waitReplicaSources = [&]() __aicore__ {
             if (splitReplicaWeights && PeerwiseSourceReady()) {
                 // Publication on the peer's caller stream precedes its phase-0 signal.
@@ -3097,16 +4368,42 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         bwdW1Pending_ = false;
         bwdW1PeersLo_ = 0ULL;
         bwdW1PeersHi_ = 0ULL;
+        twoLevelWeightAllMask_ = 0U;
+        twoLevelRepW1Pending_ = false;
+        twoLevelSibW1Pending_ = false;
+        twoLevelWeightsActive_ = false;
+        twoLevelWeightCap_ = 0U;
         // No shared lane state is used for the W2 decision. AIV1 must not start
         // the MTE fallback when AIV0 owns this pull, even on a group without a spare QP.
         const bool pullW2 = (a.backwardTransportFlags & kOwnerDwGet) && splitReplicaWeights &&
                             (shared || replayByExpert) && PeerwiseSourceReady();
         const uint32_t w2Workers = pullW2 ? BackwardReplicaWeightWorkers(true) : 0U;
+        if (w2Workers > 0U && bwdReplicaWeightWorkers_ == w2Workers && w1MteSlots_ == 0U &&
+            twoLevelWeightsGlobal) {
+            const uint32_t homeS = static_cast<uint32_t>(replica_.desc[MegaMoeBalance::kHomeExperts]);
+            const uint32_t physS = static_cast<uint32_t>(replica_.desc[MegaMoeBalance::kPhysicalExperts]);
+            for (uint32_t slot = homeS; slot < physS; ++slot) {
+                TwoLevelWeightGroup grp{};
+                if (!FindTwoLevelWeightGroup(a, replica_, gradientTiles_, slot, grp)) continue;
+                twoLevelWeightAllMask_ |= (1U << (slot - homeS));
+            }
+            if (twoLevelWeightAllMask_ != 0U) {
+                twoLevelWeightsActive_ = true;
+                twoLevelWeightCap_ = w2Workers < kTwoLevelMaxCap ? w2Workers : kTwoLevelMaxCap;
+                twoLevelWeightRepMask_ &= twoLevelWeightAllMask_;
+            }
+        }
         uint64_t w2Lo = 0ULL, w2Hi = 0ULL;
         if (w2Workers) {
             if (!(VCore() & 1U) && VCore() / 2U < w2Workers) {
                 waitReplicaSources();
-                SubmitBackwardReplicaGet(1U, w2Workers, w2Lo, w2Hi);
+                SubmitBackwardReplicaGetHelper(a, replica_, timer_, w1MteSlots_,
+                                               1U, UINT32_MAX, w2Workers,
+                                               0ULL, 0ULL, w2Lo, w2Hi, twoLevelWeightAllMask_);
+                if (twoLevelWeightsActive_ && twoLevelWeightRepMask_) {
+                    SubmitTwoLevelWeightGet(a, replica_, gradientTiles_, timer_,
+                                            1U, twoLevelWeightRepMask_, w2Workers, twoLevelWeightCap_);
+                }
             }
         }
 #else
@@ -3125,27 +4422,93 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         }
         if (UsesWaveBackwardParams(a)) PrepareWavePlans();
         const bool interleaveReplayDispatch = replayBeforeDispatch && flexRecompute;
+        const uint32_t aiv0ReplayWorkers = Aiv0OverlapReplayWorkers(
+            a, gradientTiles_, replayByExpert, HasSavedGateUp(SaveMode()), PeerwiseSourceReady(),
+            UsesWaveBackwardParams(a), UsesReplicaSchedule(), DispatchBf16(), UsesBackwardUdma(), GetBlockNum());
         if (sender) {
             if (replayBeforeDispatch && !interleaveReplayDispatch) ReplayBeforeDispatch();
             else if (!shared && !replayByExpert) PrepareRawRows(worker, GetBlockNum());
         } else if (shared || replayByExpert) {
-            if (shared) PrepareSharedGradientInputs();
+            const auto quantSharedRows = [&](uint64_t source, uint64_t q, uint64_t scale, uint32_t width,
+                                             uint32_t w, uint32_t ws, uint32_t rows, uint32_t firstRow,
+                                             uint32_t paddedBefore, uint32_t pitch) __aicore__ {
+                TokenQuantRows(source, q, scale, width, w, ws, rows, firstRow, paddedBefore, pitch);
+            };
+            const auto publishSharedVector = [&](uint32_t value) __aicore__ {
+                PublishFlag(SHARED_VECTOR, 0, worker, value);
+            };
+            // Step 1: quantize token-axis shared dY while AIC runs Shared dHp.
+            const bool deferSharedRest = a.shared.m <= 2048U;
+            if (shared) {
+                PrepareSharedDyInputImpl(a.shared, timer_, worker, GetBlockNum(), quantSharedRows);
+                if (!deferSharedRest) {
+                    PrepareSharedRestInputsImpl(a.shared, timer_, worker, GetBlockNum(), quantSharedRows,
+                                                publishSharedVector);
+                }
+            }
+            // Step 2: overlap BackwardExpert(0U) replay BEFORE W1.T reuses QPs 32..35.
+            if (aiv0ReplayWorkers > 0U && worker < aiv0ReplayWorkers) {
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+                const uint32_t replayQp = UsesBackwardUdma() ? (GetBlockNum() + worker) : UINT32_MAX;
+#else
+                constexpr uint32_t replayQp = UINT32_MAX;
+#endif
+                const uint32_t e0 = BackwardExpert(0U);
+                const uint32_t rows0 = Rows(e0);
+                if (rows0) {
+                    MegaMoeTrainTimerPassiveScope replay(timer_, MegaMoeTrainTimer::AIV_BW_DISPATCH, e0, 0, rows0,
+                                                        UINT32_MAX, 256, 256, 0, 0, 0x2000);
+                    ReplaySourceRows(worker, aiv0ReplayWorkers, e0, true, 0U, nullptr, nullptr, nullptr,
+                                     replayQp);
+                }
+            }
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+            // Step 3: retire W2.T (unblocking AIC routed dHp) and submit W1.T GETs
+            // BEFORE waiting on Shared dHp / SwiGLUGrad / X / dZ quantization.
             // AIV0 uses its spare queue in strict W2.T -> W1.T -> owner dW order.
+            // Retire W2.T per peer, publishing its ready lines and immediately
+            // chaining that peer's W1.T GET while slower peers finish W2.T.
+            uint64_t chainedW1Lo = 0ULL, chainedW1Hi = 0ULL;
+            const bool chainW1 = (bwdReplicaWeightWorkers_ > 0U && bwdReplicaWeightWorkers_ == w2Workers);
             if (w2Lo || w2Hi) {
-                RetireBackwardReplicaGet(1U, w2Workers, w2Lo, w2Hi);
+                RetireBackwardReplicaGetImpl(a, replica_, timer_, w1MteSlots_,
+                                             1U, w2Workers, w2Lo, w2Hi,
+                                             chainW1, chainedW1Lo, chainedW1Hi,
+                                             bwdW1PeersLo_, bwdW1PeersHi_, twoLevelWeightAllMask_);
+            }
+            if (twoLevelWeightsActive_) {
+                if (twoLevelWeightRepMask_) {
+                    RetireTwoLevelWeightGet(a, replica_, gradientTiles_, timer_,
+                                            1U, twoLevelWeightRepMask_, w2Workers, twoLevelWeightCap_);
+                    SubmitTwoLevelWeightGet(a, replica_, gradientTiles_, timer_,
+                                            0U, twoLevelWeightRepMask_, bwdReplicaWeightWorkers_, twoLevelWeightCap_);
+                    twoLevelRepW1Pending_ = true;
+                }
+                FinishTwoLevelWeightCopy(a, replica_, gradientTiles_, 1U,
+                                         twoLevelWeightAllMask_, twoLevelWeightCap_, worker, GetBlockNum());
+                twoLevelSibW1Pending_ = (twoLevelWeightAllMask_ != 0U);
+            }
+            if (splitReplicaWeights && bwdReplicaWeightWorkers_ > 0U) {
+                // All AIV0 workers own an MTE slice, even those with no spare QP.
+                if (worker < bwdReplicaWeightWorkers_ || w1MteSlots_) waitReplicaSources();
+                if (worker < bwdReplicaWeightWorkers_) {
+                    SubmitBackwardReplicaGetHelper(a, replica_, timer_, w1MteSlots_,
+                                                   0U, UINT32_MAX, bwdReplicaWeightWorkers_,
+                                                   chainedW1Lo, chainedW1Hi,
+                                                   bwdW1PeersLo_, bwdW1PeersHi_, twoLevelWeightAllMask_);
+                    bwdW1Pending_ = (bwdW1PeersLo_ != 0ULL || bwdW1PeersHi_ != 0ULL);
+                }
             }
 #endif
+            // Step 4: wait for Shared dHp and finish SwiGLUGrad + Activation + X + dZ (deferred for small bs).
+            if (shared && deferSharedRest) {
+                PrepareSharedRestInputsImpl(a.shared, timer_, worker, GetBlockNum(), quantSharedRows,
+                                            publishSharedVector);
+            }
+            // Step 5: non-UDMA fallback / non-FlexBal dY prefix.
             if (splitReplicaWeights) {
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
-                if (bwdReplicaWeightWorkers_ > 0U) {
-                    // All AIV0 workers own an MTE slice, even those with no spare QP.
-                    if (worker < bwdReplicaWeightWorkers_ || w1MteSlots_) waitReplicaSources();
-                    if (worker < bwdReplicaWeightWorkers_) {
-                        SubmitBackwardReplicaGet(0U, bwdReplicaWeightWorkers_, bwdW1PeersLo_, bwdW1PeersHi_);
-                        bwdW1Pending_ = (bwdW1PeersLo_ != 0ULL || bwdW1PeersHi_ != 0ULL);
-                    }
-                } else
+                if (bwdReplicaWeightWorkers_ == 0U)
 #endif
                 {
                     if (!PeerwiseSourceReady()) WaitWorkers(SOURCE_PEERS_READY, 0, GetBlockNum());
@@ -3211,13 +4574,15 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         const bool ownerPair = !wideOwner && FlexPipeline(MegaMoeTransport::kFlexOwner) && replayByExpert &&
                                PeerwiseSourceReady() && gradientTiles_.sharedHomes.Any();
         const bool helpOwner = ownerPair && !OwnsDxCombine() && VCore() % 2 == 0;
-        // G2_SEQUENCE handoff slots 0..5 require at least 6 physical expert slots
-        // so slot 4 (ownerFold) and slot 5 (balanceOwner) never alias DB_SEQUENCE.
+        // G2_SEQUENCE handoff slots 0..3 (assistOwner + ownerDp) fit whenever
+        // a.experts >= 4U (e.g. Case 2 EP=128 with home=2, experts=4).
+        // Slot 4 (ownerFold) and slot 5 (balanceOwner) require a.experts >= 6U
+        // so they never alias DB_SEQUENCE.
         const bool ownerDp = ownerPair && (a.backwardTransportFlags & kOwnerDp) &&
                              FlexPipeline(MegaMoeTransport::kFlexDp) &&
                              !DispatchBf16() && FitsDpPage(a.ffn, a.mapStride) &&
-                             a.experts >= 6U && AggregatesDzDone();
-        gradientTiles_.balanceOwner = ownerDp && (a.backwardTransportFlags & kOwnerBalance);
+                             a.experts >= 4U && AggregatesDzDone();
+        gradientTiles_.balanceOwner = ownerDp && a.experts >= 6U && (a.backwardTransportFlags & kOwnerBalance);
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
         // BindUdma checks the spare lane after the weight pulls retire.
         // Zero permits local and remote peers on every bound lane.
@@ -3230,16 +4595,66 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
              GetBlockNum() == 32U && kOwnerGetLanes < 32U &&
              aclshmemi_udma_qp_info_fetch()->qp_num >= 32U + kOwnerGetLanes);
 #endif
-        ConsumeGradientTiles(combineExpert, combineSequence, replayByExpert, helpOwner ? &drain : nullptr, ownerDp);
+        const bool tsRsgRankActive =
+            a.balanceMap && gradientTiles_.preReduceNodeRanks != 0U && gradientTiles_.TsRsgActive();
+        const bool preReduceLane = a.balanceMap && gradientTiles_.preReduceNodeRanks != 0U && !OwnsDxCombine();
+        const bool tsRsgLane = tsRsgRankActive && !OwnsDxCombine();
+        MegaMoeBalance::PreReducePlan preReducePlan_{};
+        MegaMoeBalance::TsRsgPlan tsRsgPlan_{};
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
-        if (VCore() % 2 == 0 && bwdW1Pending_) {
-            RetireBackwardReplicaGet(0U, bwdReplicaWeightWorkers_, bwdW1PeersLo_, bwdW1PeersHi_);
-            bwdW1Pending_ = false;
+        bool tsRsgAssistAiv1 = false;
+        const bool tsRsgReserveOwner = gradientTiles_.sharedHomes.Any();
+        if (tsRsgRankActive && replayByExpert && (a.backwardTransportFlags & kOwnerGetMask) &&
+            a.ownerDwScratch != 0ULL && gradientTiles_.fp32 && gradientTiles_.packedPartials &&
+            gradientTiles_.prefetchRemote) {
+            const uint32_t totalQps = aclshmemi_udma_qp_info_fetch()->qp_num;
+            const uint32_t avail = totalQps > GetBlockNum()
+                                       ? (totalQps - GetBlockNum() < GetBlockNum() ? totalQps - GetBlockNum() : GetBlockNum())
+                                       : 0U;
+            const uint32_t assistLimit = MegaMoeBalance::GradientTiles::TsRsgAssistLimit(
+                avail, MegaMoeBalance::GradientTiles::kOwnerScratchTotalTiles, tsRsgReserveOwner,
+                MegaMoeBalance::GradientTiles::kOwnerWeightLanes, GetBlockNum());
+            if (avail > 0U && avail <= GetBlockNum() && worker < assistLimit &&
+                gradientTiles_.slots > gradientTiles_.home && gradientTiles_.regions[a.rank] != nullptr) {
+                __gm__ uint64_t* base = TwoLevelFlagBase(gradientTiles_, a.rank, gradientTiles_.home);
+                if (tsRsgLane) {
+                    tsRsgPlan_.aiv1Arrived = base + (64U + worker) * MegaMoeBalance::kEpochLineWords;
+                    tsRsgPlan_.aiv0Reply = base + (80U + worker) * MegaMoeBalance::kEpochLineWords;
+                } else if (OwnsDxCombine() && VCore() % 2U == 1U) {
+                    tsRsgAssistAiv1 = true;
+                }
+            }
         }
-        // This AIV0 worker has retired its weight QP before loaning it to the owner drain.
+#endif
+        ConsumeGradientTiles(combineExpert, combineSequence, replayByExpert, helpOwner ? &drain : nullptr, ownerDp,
+                             preReduceLane ? &preReducePlan_ : nullptr,
+                             tsRsgLane ? &tsRsgPlan_ : nullptr);
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+        if (VCore() % 2 == 0 && (bwdW1Pending_ || twoLevelRepW1Pending_ || twoLevelSibW1Pending_)) {
+            if (bwdW1Pending_) {
+                RetireBackwardReplicaGetImpl(a, replica_, timer_, w1MteSlots_,
+                                             0U, bwdReplicaWeightWorkers_, bwdW1PeersLo_, bwdW1PeersHi_,
+                                             false, bwdW1PeersLo_, bwdW1PeersHi_, bwdW1PeersLo_, bwdW1PeersHi_,
+                                             twoLevelWeightAllMask_);
+                bwdW1Pending_ = false;
+            }
+            if (twoLevelWeightsActive_ && (twoLevelRepW1Pending_ || twoLevelSibW1Pending_)) {
+                if (twoLevelRepW1Pending_) {
+                    RetireTwoLevelWeightGet(a, replica_, gradientTiles_, timer_, 0U,
+                                            twoLevelWeightRepMask_, bwdReplicaWeightWorkers_, twoLevelWeightCap_);
+                    twoLevelRepW1Pending_ = false;
+                }
+                FinishTwoLevelWeightCopy(a, replica_, gradientTiles_, 0U,
+                                         twoLevelWeightAllMask_, twoLevelWeightCap_, VCore() / 2U, GetBlockNum());
+                twoLevelSibW1Pending_ = false;
+            }
+        }
+        // This AIV0 worker has retired its weight QP before loaning it to the owner drain or TS-RSG.
         if ((a.backwardTransportFlags & kOwnerGetMask) && VCore() % 2U == 0 && !OwnsDxCombine() &&
             a.balanceMap && replayByExpert) {
-            gradientTiles_.BindUdma(Addr(a.ownerDwScratch), VCore() / 2U, GetBlockNum(), kOwnerGetLanes);
+            gradientTiles_.BindUdma(Addr(a.ownerDwScratch), VCore() / 2U, GetBlockNum(),
+                                    MegaMoeBalance::GradientTiles::kOwnerWeightLanes, tsRsgLane,
+                                    MegaMoeBalance::GradientTiles::kOwnerScratchTotalTiles);
         }
 #endif
         const bool splitOwner = a.balanceMap && gradientTiles_.sharedHomes.Any();
@@ -3269,30 +4684,161 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             handoff.flex = flexOwner;
             handoff.fold = ownerFold;
         }
+        const uint32_t ownerNodeNodes =
+            a.ranksPerNode > 1U ? (a.world + a.ranksPerNode - 1U) / a.ranksPerNode : 1U;
+        const uint64_t peerResultBytes = peer.dp - peer.result;
+        const uint32_t peerResultCapTiles = static_cast<uint32_t>(
+            peerResultBytes / (MegaMoeBalance::kGradTileM * MegaMoeBalance::kGradTileN * sizeof(float)));
+        const uint32_t ownerNodePerWorkerCap = GetBlockNum() ? (peerResultCapTiles / GetBlockNum()) : 0U;
+        const bool ownerNodeEligible =
+            !wideOwner && a.balanceMap && a.ranksPerNode > 1U && ownerNodeNodes >= 3U &&
+            a.peers != 0ULL && Peer(a.rank, 0ULL) != nullptr &&
+            gradientTiles_.TsRsgActive() && ownerNodePerWorkerCap > 0U && a.ownerDwScratch != 0ULL &&
+            gradientTiles_.slots > gradientTiles_.home && gradientTiles_.regions[a.rank] != nullptr &&
+            GetBlockNum() == 32U && OwnsDxCombine() == (VCore() % 2U == 1U);
+        const auto runOwnerNodeDrain = [&](bool waitDrain) __aicore__ {
+            MegaMoeBalance::OwnerNodeHandoff nodeHandoff{};
+            if (waitDrain && ownerNodeEligible && !drain.assisting && gradientTiles_.sharedHomes.Any()) {
+                __gm__ uint64_t* nodeFlagBase = reinterpret_cast<__gm__ uint64_t*>(Peer(a.rank, peer.ownerNode));
+                const uint32_t nodeBegin = (a.rank / a.ranksPerNode) * a.ranksPerNode;
+                const uint32_t nodeEnd =
+                    (nodeBegin + a.ranksPerNode < a.world) ? (nodeBegin + a.ranksPerNode) : a.world;
+                nodeHandoff.flagBase = nodeFlagBase;
+                nodeHandoff.peersTable = Addr(a.peers);
+                nodeHandoff.peerResultOff = peer.result;
+                nodeHandoff.peerXqOff = peer.xq;
+                nodeHandoff.nodeBegin = nodeBegin;
+                nodeHandoff.nodeCount = nodeEnd - nodeBegin;
+                nodeHandoff.perWorkerCap = ownerNodePerWorkerCap;
+                nodeHandoff.worker = worker;
+                uint32_t openOwners = 0U;
+                uint32_t availHelpers = 0U;
+                for (uint32_t p = nodeBegin; p < nodeEnd; ++p) {
+                    if (Peer(p, 0ULL) == nullptr) continue;
+                    const uint64_t pSt = ReadGmByPassDCache(
+                        reinterpret_cast<__gm__ uint64_t*>(Peer(p, peer.ownerNode)) +
+                        MegaMoeBalance::kNodeOwnerStateLine * MegaMoeBalance::kEpochLineWords);
+                    if (p == a.rank || (pSt & 3ULL) != MegaMoeBalance::kNodeStateClosed) ++openOwners;
+                    else ++availHelpers;
+                }
+                const uint32_t helpersPerOwner =
+                    (availHelpers && openOwners) ? ((availHelpers + openOwners - 1U) / openOwners) : availHelpers;
+                nodeHandoff.expectedAssist = static_cast<uint8_t>(helpersPerOwner);
+                nodeHandoff.active = true;
+                if (worker == 0U) {
+                    const uint64_t openState =
+                        MegaMoeBalance::kNodeStateOpen |
+                        (uint64_t(gradientTiles_.weightedOwnerDrain ? 1U : 0U) << 8U) |
+                        (uint64_t(gradientTiles_.balanceOwner ? 1U : 0U) << 9U);
+                    AscendC::WriteGmByPassDCache(
+                        nodeFlagBase + MegaMoeBalance::kNodeOwnerStateLine * MegaMoeBalance::kEpochLineWords,
+                        openState);
+                    DataSyncBarrier<MemDsbT::ALL>();
+                }
+            } else if (waitDrain && worker == 0U && a.peers != 0ULL && a.ranksPerNode > 1U &&
+                       a.world > a.ranksPerNode && Peer(a.rank, 0ULL) != nullptr) {
+                __gm__ uint64_t* nodeFlagBase = reinterpret_cast<__gm__ uint64_t*>(Peer(a.rank, peer.ownerNode));
+                AscendC::WriteGmByPassDCache(
+                    nodeFlagBase + MegaMoeBalance::kNodeOwnerStateLine * MegaMoeBalance::kEpochLineWords,
+                    MegaMoeBalance::kNodeStateClosed);
+                DataSyncBarrier<MemDsbT::ALL>();
+            }
+            gradientTiles_.DrainReady(drain, GetBlockNum(), waitDrain, timer_,
+                                      assistOwner ? &handoff : nullptr, 0, true,
+                                      nodeHandoff.active ? &nodeHandoff : nullptr);
+            if (waitDrain && worker == 0U && nodeHandoff.flagBase != nullptr) {
+                AscendC::WriteGmByPassDCache(
+                    nodeHandoff.flagBase + MegaMoeBalance::kNodeOwnerStateLine * MegaMoeBalance::kEpochLineWords,
+                    MegaMoeBalance::kNodeStateClosed);
+                DataSyncBarrier<MemDsbT::ALL>();
+            }
+        };
+        bool phase0Acquired = false;
+        const auto acquirePhase0ForBalance = [&]() __aicore__ {
+            if (phase0Acquired || !replayByExpert) return;
+            // SourceFenceForSharedReplay skips the phase-0 receive on AIV0
+            // for both UDMA and MTE, even when flexOwner is false (e.g. odd bs).
+            // Acquire every peer's phase-0 signal before Collect reads Active().
+            if (PeerwiseSourceReady()) {
+                for (uint32_t r = 0; r < a.world; ++r) WaitReplaySource(r);
+            } else {
+                for (uint32_t r = 0; r < a.world; ++r) {
+                    if (r == a.rank) continue;
+                    auto* signal = reinterpret_cast<__gm__ int32_t*>(Peer(a.rank, uint64_t(r) * 64));
+                    while (ReadGmByPassDCache(signal) < int32_t(a.generation)) {
+                    }
+                }
+            }
+            DataSyncBarrier<MemDsbT::ALL>();
+            phase0Acquired = true;
+        };
+        if (preReduceLane) {
+            if (!preReducePlan_.collected) {
+                if (!drain.started) acquirePhase0ForBalance();
+                gradientTiles_.CollectPreReduce(preReducePlan_);
+            }
+            if (preReducePlan_.pending) {
+                gradientTiles_.DrainPreReduce(preReducePlan_, worker, GetBlockNum(), /*wait=*/false);
+            }
+        }
+        if (tsRsgLane) {
+            if (!tsRsgPlan_.collected) {
+                if (!drain.started) acquirePhase0ForBalance();
+                gradientTiles_.CollectTsRsg(tsRsgPlan_);
+                if (!tsRsgPlan_.pending) gradientTiles_.CompleteTsRsgHandoff(tsRsgPlan_);
+            }
+            if (tsRsgPlan_.pending && (!drain.started || !drain.issuedMask)) {
+                gradientTiles_.DrainTsRsg(tsRsgPlan_, worker, GetBlockNum(), /*wait=*/false);
+            }
+        }
         if (ownerLane) {
             if (!drain.started) {
                 if (replayByExpert) {
-                    // SourceFenceForSharedReplay skips the phase-0 receive on AIV0
-                    // for both UDMA and MTE, even when flexOwner is false (e.g. odd bs).
-                    // Acquire every peer's phase-0 signal before Collect reads Active().
-                    if (PeerwiseSourceReady()) {
-                        for (uint32_t r = 0; r < a.world; ++r) WaitReplaySource(r);
-                    } else {
-                        for (uint32_t r = 0; r < a.world; ++r) {
-                            if (r == a.rank) continue;
-                            auto* signal = reinterpret_cast<__gm__ int32_t*>(Peer(a.rank, uint64_t(r) * 64));
-                            while (ReadGmByPassDCache(signal) < int32_t(a.generation)) {
+                    if (!phase0Acquired) {
+                        if (PeerwiseSourceReady()) {
+                            for (uint32_t r = 0; r < a.world; ++r) WaitReplaySource(r);
+                        } else {
+                            for (uint32_t r = 0; r < a.world; ++r) {
+                                if (r == a.rank) continue;
+                                auto* signal = reinterpret_cast<__gm__ int32_t*>(Peer(a.rank, uint64_t(r) * 64));
+                                while (ReadGmByPassDCache(signal) < int32_t(a.generation)) {
+                                }
                             }
                         }
+                        DataSyncBarrier<MemDsbT::ALL>();
+                        phase0Acquired = true;
                     }
-                    DataSyncBarrier<MemDsbT::ALL>();
                 }
                 gradientTiles_.StartDrain(drain, VCore() / 2, GetBlockNum(), Addr(a.dw1), Addr(a.dw2), true,
                                           DrainPart::All);
             }
+            // Deadlock-free interleaving: a rank can simultaneously own a shared
+            // home and host replica/TS-RSG slots for a remote owner. Never block in
+            // DrainReady(wait=true) (or pass single-shot handoff) before
+            // DrainPreReduce and DrainTsRsg have finished completely.
+            while ((preReducePlan_.pending || tsRsgPlan_.pending) && drain.pending) {
+                const bool prProgressed = preReducePlan_.pending
+                    ? gradientTiles_.DrainPreReduce(preReducePlan_, worker, GetBlockNum(), /*wait=*/false)
+                    : false;
+                const bool tsProgressed = (tsRsgPlan_.pending && !drain.issuedMask)
+                    ? gradientTiles_.DrainTsRsg(tsRsgPlan_, worker, GetBlockNum(), /*wait=*/false)
+                    : false;
+                gradientTiles_.DrainReady(drain, GetBlockNum(), /*wait=*/false, timer_, nullptr);
+                if (!prProgressed && !tsProgressed && (preReducePlan_.pending || tsRsgPlan_.pending) &&
+                    drain.pending) {
+                    const uint64_t spinStart = GetSystemCycle();
+                    while (GetSystemCycle() - spinStart < 64) {}
+                }
+            }
+            if (preReducePlan_.pending) {
+                gradientTiles_.DrainPreReduce(preReducePlan_, worker, GetBlockNum(), /*wait=*/true);
+            }
+            if (tsRsgPlan_.pending) {
+                gradientTiles_.DrainTsRsg(tsRsgPlan_, worker, GetBlockNum(), /*wait=*/true);
+            }
             // Reuse the exact early cursor, including holes. On AIV1
             // arrival only untouched suffixes can change ownership.
-            gradientTiles_.DrainReady(drain, GetBlockNum(), earlyOwner, timer_, assistOwner ? &handoff : nullptr);
+            runOwnerNodeDrain(earlyOwner);
             // In the fused profile replayByExpert is always true. AIV0 has
             // published all dZ/X/dY inputs and the preceding blocking drain
             // has no pending tile. AIV1 independently finishes dX and dP.
@@ -3434,6 +4980,61 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                 Zero(a.dw2 + e * dw2Bytes, dw2Bytes);
             }
 
+        if (preReducePlan_.pending) {
+            gradientTiles_.DrainPreReduce(preReducePlan_, worker, GetBlockNum(), /*wait=*/true);
+        }
+        if (tsRsgPlan_.pending) {
+            gradientTiles_.DrainTsRsg(tsRsgPlan_, worker, GetBlockNum(), /*wait=*/true);
+        } else if (tsRsgLane) {
+            gradientTiles_.CompleteTsRsgHandoff(tsRsgPlan_);
+        }
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+        if (tsRsgAssistAiv1) {
+            RetireDxPut();
+            __gm__ uint64_t* base = TwoLevelFlagBase(gradientTiles_, a.rank, gradientTiles_.home);
+            __gm__ uint64_t* arr = base + (64U + worker) * MegaMoeBalance::kEpochLineWords;
+            __gm__ uint64_t* rep = base + (80U + worker) * MegaMoeBalance::kEpochLineWords;
+            DataSyncBarrier<MemDsbT::ALL>();
+            WriteGmByPassDCache(arr, uint64_t{1});
+            DataSyncBarrier<MemDsbT::ALL>();
+            uint64_t reply = 0ULL;
+            do {
+                reply = ReadGmByPassDCache(rep);
+            } while (reply == 0ULL);
+            if ((reply & MegaMoeBalance::GradientTiles::kTsRsgAssistTag) != 0ULL) {
+                gradientTiles_.BindAssistTsRsgUdma(
+                    Addr(a.ownerDwScratch), worker, GetBlockNum(), BackwardUdmaQueue(),
+                    MegaMoeBalance::GradientTiles::kOwnerScratchTotalTiles, tsRsgReserveOwner,
+                    MegaMoeBalance::GradientTiles::kOwnerWeightLanes);
+                if (replayByExpert) {
+                    if (PeerwiseSourceReady()) {
+                        for (uint32_t r = 0; r < a.world; ++r) WaitReplaySource(r);
+                    } else {
+                        for (uint32_t r = 0; r < a.world; ++r) {
+                            if (r == a.rank) continue;
+                            auto* signal = reinterpret_cast<__gm__ int32_t*>(Peer(a.rank, uint64_t(r) * 64));
+                            while (ReadGmByPassDCache(signal) < int32_t(a.generation)) {}
+                        }
+                    }
+                    DataSyncBarrier<MemDsbT::ALL>();
+                }
+                gradientTiles_.CollectTsRsg(tsRsgPlan_);
+                if (tsRsgPlan_.pending) {
+                    const uint32_t cutM = static_cast<uint32_t>((reply >> 40) & 0xFFULL);
+                    const uint32_t cutG = static_cast<uint32_t>((reply >> 24) & 0xFFFFULL);
+                    const uint32_t cutT = static_cast<uint32_t>(reply & 0xFFFFFFULL);
+                    tsRsgPlan_.nextMatrix = static_cast<uint8_t>(cutM);
+                    tsRsgPlan_.nextGroup = static_cast<uint16_t>(cutG);
+                    tsRsgPlan_.nextTile = static_cast<uint16_t>(cutT);
+                    tsRsgPlan_.handoffMatrix = static_cast<uint8_t>(cutM);
+                    tsRsgPlan_.handoffGroup = static_cast<uint8_t>(cutG);
+                    tsRsgPlan_.handoffCut = static_cast<uint16_t>(cutT);
+                    tsRsgPlan_.assistParity = 2U;
+                    gradientTiles_.DrainTsRsg(tsRsgPlan_, worker, GetBlockNum(), /*wait=*/true);
+                }
+            }
+        }
+#endif
         if (earlyOwner) {
             if (!ownerLane) FenceReturnedDxDp();
         } else {
@@ -3441,7 +5042,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         }
         bool foldHere = !ownerLane;
         if (ownerLane) {
-            if (!earlyOwner) gradientTiles_.DrainReady(drain, GetBlockNum(), true, timer_);
+            if (!earlyOwner) runOwnerNodeDrain(true);
             // AIV0 wrote exactly one decision in DrainReady. Only a fully
             // completed drain may take the second fold. A late request
             // leaves it with AIV1 regardless of whether SUM could be split.
@@ -3501,7 +5102,8 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                 // core-local and assisting AIV1 cores run pipelined UDMA GET.
                 if (a.backwardTransportFlags & kOwnerGetMask) {
                     gradientTiles_.BindAssistUdma(Addr(a.ownerDwScratch), VCore() / 2U, GetBlockNum(),
-                                                  kOwnerGetLanes, BackwardUdmaQueue());
+                                                  MegaMoeBalance::GradientTiles::kOwnerWeightLanes,
+                                                  BackwardUdmaQueue());
                 }
 #endif
                 gradientTiles_.StartAdaptiveAssistDrain(drain, VCore() / 2, GetBlockNum(), Addr(a.dw1), Addr(a.dw2),
@@ -3509,6 +5111,11 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                 gradientTiles_.DrainReady(drain, GetBlockNum(), true, timer_);
             }
         }
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+        if (ownerNodeEligible && !splitOwner) {
+            RunOwnerNodeHelperImpl(a, peer, gradientTiles_, drain, ownerNodePerWorkerCap, BackwardUdmaQueue());
+        }
+#endif
         RankFence(2);
         WaitWorkers(DW_DONE, 0, GetBlockNum());
         VectorPublish();
@@ -3632,13 +5239,43 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             constexpr uint32_t tail = 2U;
             if (ownerCubeSchedule_ && gradientTiles_.prefetchRemote && gradientTiles_.fp32 &&
                 gradientTiles_.packedPartials && (a.backwardTransportFlags & kOwnerAllPeerGet)) {
+                uint32_t guestsCount = gradientTiles_.indexedGuests;
+                if (gradientTiles_.TwoLevelActive() && guestsCount != UINT32_MAX &&
+                    guestsCount <= MegaMoeBalance::GradientTiles::kIndexedGuests) {
+                    const uint32_t rpn = gradientTiles_.preReduceNodeRanks;
+                    const uint32_t selfNode = a.rank / rpn;
+                    uint32_t collapsed = 0U;
+                    uint64_t nodeMask[MegaMoeBalance::GradientTiles::kSnapshotHomes]{};
+                    uint64_t word = 0ULL;
+                    for (uint32_t j = 0U; j < guestsCount; ++j, word >>= 16U) {
+                        if (j % 4U == 0U) {
+                            word = AscendC::ReadGmByPassDCache(gradientTiles_.HomeMaskWord() + 1U + j / 4U);
+                        }
+                        const uint32_t local = (word >> MegaMoeBalance::GradientTiles::kSnapshotIdBits) &
+                                               (MegaMoeBalance::GradientTiles::kSnapshotHomes - 1U);
+                        const uint32_t id = word & (MegaMoeBalance::GradientTiles::kSnapshotSlots - 1U);
+                        const uint32_t p = id / a.experts;
+                        const uint32_t node = p / rpn;
+                        if (node == selfNode || node >= 64U) {
+                            ++collapsed;
+                        } else if (!(nodeMask[local] & (1ULL << node))) {
+                            nodeMask[local] |= (1ULL << node);
+                            ++collapsed;
+                        }
+                    }
+                    guestsCount = collapsed;
+                }
+                const uint32_t sharedCount = SharedHomeCount(gradientTiles_);
+                const bool lowFanInCorr =
+                    sharedCount >= 2U && gradientTiles_.indexedGuests != UINT32_MAX &&
+                    gradientTiles_.indexedGuests <= 4U * sharedCount;
                 const uint32_t home = a.experts / 2U;
-                for (uint32_t i = 0; i < home && i < tail; ++i) {
+                for (uint32_t i = 0; !lowFanInCorr && i < home && i < tail; ++i) {
                     const uint32_t e = home - 1U - i;
                     if (gradientTiles_.SharedHome(e) || !Rows(e)) break;
                     const uint32_t k = (Rows(e) + 63U) / 64U * 64U;
-                    if (!ShouldShareDw1(kFlexWorkers, kOwnerGetLanes, gradientTiles_.indexedGuests,
-                                        2U * Dw2Jobs(), k)) break;
+                    if (!ShouldShareDw1(kFlexWorkers, kOwnerGetLanes, guestsCount,
+                                        2U * Dw2Jobs(), k, gradientTiles_.TsRsgActive())) break;
                     tailMask |= 1U << e;
                     if (GetBlockIdx() >= kOwnerGetLanes) {
                         readyDw1_.retired[e] = OwnedTileMask(readyDw1_.first[e], 2U * Dw2Jobs());
@@ -3647,6 +5284,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                 }
             }
         }
+        dw1TailMask_ = tailMask;
         ComputeDBTiles();
         if (borrowShared_) {
             // Every dZ producer released activation first. A completed dZ

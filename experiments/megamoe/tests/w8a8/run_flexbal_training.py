@@ -696,7 +696,25 @@ def main():
                 weight_grad_dtype=grad_dtype,
             )
             if placement and not placement.is_identity:
-                owner_gradients(partial, placement.snapshot, rank, report_group)
+                ranks_per_node = int(os.environ.get("LOCAL_WORLD_SIZE", "8"))
+                num_nodes = (world + ranks_per_node - 1) // ranks_per_node if ranks_per_node > 1 else 1
+                two_level_pre_reduce = (
+                    ranks_per_node > 1
+                    and world > ranks_per_node
+                    and grad_dtype == torch.float32
+                    and args.hidden % 256 == 0
+                    and args.ffn % 256 == 0
+                    and num_nodes > 1
+                    and args.expert_per_rank * (num_nodes - 1) <= 64
+                )
+                owner_gradients(
+                    partial,
+                    placement.snapshot,
+                    rank,
+                    report_group,
+                    ranks_per_node=ranks_per_node,
+                    two_level_pre_reduce=two_level_pre_reduce,
+                )
                 import numpy as np
 
                 np.testing.assert_array_equal(
@@ -753,6 +771,7 @@ def main():
                 width = actual.element_size()
                 a, b = actual.view(torch.uint8).reshape(-1, width), expected.view(torch.uint8).reshape(-1, width)
                 count, first, max_error, difference_sq, reference_sq = 0, None, 0.0, 0.0, 0.0
+                actual_sq, dot_prod, nonfinite = 0.0, 0.0, 0
                 for start in range(0, len(a), 1 << 20):
                     end = start + (1 << 20)
                     different = (a[start:end] != b[start:end]).any(dim=1)
@@ -760,15 +779,32 @@ def main():
                     if n and first is None:
                         first = start + int(different.nonzero()[0].item())
                     count += n
+                    pred = actual.flatten()[start:end].float()
                     target = expected.flatten()[start:end].float()
-                    error = actual.flatten()[start:end].float() - target
+                    valid = torch.isfinite(pred) & torch.isfinite(target)
+                    nonfinite += int((~valid).sum())
+                    pred_v = torch.where(valid, pred, 0.0)
+                    target_v = torch.where(valid, target, 0.0)
+                    error = pred_v - target_v
                     max_error = max(max_error, error.abs().max().item())
                     difference_sq += error.square().sum(dtype=torch.float64).item()
-                    reference_sq += target.square().sum(dtype=torch.float64).item()
+                    reference_sq += target_v.square().sum(dtype=torch.float64).item()
+                    actual_sq += pred_v.square().sum(dtype=torch.float64).item()
+                    dot_prod += (pred_v * target_v).sum(dtype=torch.float64).item()
+                if nonfinite > 0:
+                    cos_sim = 0.0
+                elif actual_sq == 0.0 and reference_sq == 0.0:
+                    cos_sim = 1.0
+                elif actual_sq > 0.0 and reference_sq > 0.0:
+                    cos_sim = dot_prod / ((actual_sq * reference_sq) ** 0.5)
+                else:
+                    cos_sim = 0.0
                 check.setdefault("mismatch", {})[name] = {
                     "elements": count,
                     "max_abs": max_error,
                     "relative_l2": (difference_sq / max(reference_sq, 1e-30)) ** 0.5,
+                    "cosine_similarity": cos_sim,
+                    "nonfinite": nonfinite,
                     "first_flat_index": first,
                     "actual": actual.flatten()[first].item(),
                     "expected": expected.flatten()[first].item(),

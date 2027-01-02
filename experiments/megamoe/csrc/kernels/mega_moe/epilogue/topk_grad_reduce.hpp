@@ -87,17 +87,32 @@ __aicore__ inline TopkGradTile ReduceTopkGradGroupedRow(Tensor products, uint32_
 }
 
 // Match dual-axis SwiGLU backward group-quant grad_weight reduction:
-// 2D AscendC::ReduceSum<float, Pattern::Reduce::AR, true>(..., {1, f}, true).
-__aicore__ inline TopkGradTile ReduceTopkGradRowDualAxis(TopkGradTile products, uint32_t f, uint32_t scratchOffset)
+// 2D AscendC::ReduceSum<float, Pattern::Reduce::AR, true>(..., {chunk, f}, true).
+// Callers may pass chunk in [1, 8] when scratchOffset holds chunk * partialPerRow floats
+// (or chunk * partialPerRow + 8 floats for the out-of-place helper).
+__aicore__ inline void ReduceTopkGradRowsDualAxisInto(TopkGradTile dst, TopkGradTile products, uint32_t chunk,
+                                                      uint32_t f, uint32_t scratchOffset)
+{
+    const uint32_t partialElems = chunk * (((f + 4095U) / 4096U) * 64U);
+    TopkGradTile partial{AscendC::TPosition::VECCALC, scratchOffset, partialElems};
+    uint32_t reduceShape[2] = {chunk, f};
+    AscendC::ReduceSum<float, AscendC::Pattern::Reduce::AR, true>(
+        dst, products, partial.template ReinterpretCast<uint8_t>(), reduceShape, true);
+}
+
+__aicore__ inline TopkGradTile ReduceTopkGradRowsDualAxis(TopkGradTile products, uint32_t chunk, uint32_t f,
+                                                          uint32_t scratchOffset)
 {
     // partialCount = CeilDiv(f, 64 * 64) * 64 (VF_LEN_FP32 = 64 on DAV_3510).
-    const uint32_t partialElems = ((f + 4095U) / 4096U) * 64U;
-    TopkGradTile partial{AscendC::TPosition::VECCALC, scratchOffset, partialElems};
+    const uint32_t partialElems = chunk * (((f + 4095U) / 4096U) * 64U);
     TopkGradTile reduced{AscendC::TPosition::VECCALC, scratchOffset + partialElems * 4U, 8U};
-    uint32_t reduceShape[2] = {1U, f};
-    AscendC::ReduceSum<float, AscendC::Pattern::Reduce::AR, true>(
-        reduced, products, partial.template ReinterpretCast<uint8_t>(), reduceShape, true);
+    ReduceTopkGradRowsDualAxisInto(reduced, products, chunk, f, scratchOffset);
     return reduced;
+}
+
+__aicore__ inline TopkGradTile ReduceTopkGradRowDualAxis(TopkGradTile products, uint32_t f, uint32_t scratchOffset)
+{
+    return ReduceTopkGradRowsDualAxis(products, 1U, f, scratchOffset);
 }
 
 }  // namespace MegaMoeImpl

@@ -134,14 +134,31 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
 
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
 // Restore full rows before reducing so FlexBal page boundaries never change the FP32 tree.
+// Batch up to 8 rows per 2D AR ReduceSum when scratchCapBytes fits, writing directly
+// into 32-byte aligned slices of sums to avoid intermediate scalar V_S/S_V copies.
 __aicore__ inline void ReduceDualAxisRows(LocalTensor<float> sums, LocalTensor<float> products,
-                                           uint32_t rows, uint32_t f, uint32_t scratchOffset)
+                                           uint32_t rows, uint32_t f, uint32_t scratchOffset,
+                                           uint32_t scratchCapBytes = 0U)
 {
-    for (uint32_t i = 0; i < rows; ++i) {
-        auto sum = MegaMoeImpl::ReduceTopkGradRowDualAxis(products[i * f], f, scratchOffset);
-        SyncFunc<HardEvent::V_S>();
-        sums.SetValue(i, sum.GetValue(0));
-        SyncFunc<HardEvent::S_V>();
+    const uint32_t partialPerRow = ((f + 4095U) / 4096U) * 64U;
+    const uint32_t batch =
+        (f % 8U) != 0U ? 1U :
+        (scratchCapBytes >= (8U * partialPerRow + 8U) * sizeof(float) ? 8U :
+        (scratchCapBytes >= (4U * partialPerRow + 8U) * sizeof(float) ? 4U : 1U));
+    for (uint32_t i = 0; i < rows;) {
+        const uint32_t remain = rows - i;
+        const uint32_t chunk = remain >= batch ? batch : remain;
+        if ((i % 8U) == 0U && scratchCapBytes >= chunk * partialPerRow * sizeof(float)) {
+            MegaMoeImpl::ReduceTopkGradRowsDualAxisInto(sums[i], products[i * f], chunk, f, scratchOffset);
+        } else {
+            auto sum = MegaMoeImpl::ReduceTopkGradRowsDualAxis(products[i * f], chunk, f, scratchOffset);
+            SyncFunc<HardEvent::V_S>();
+            for (uint32_t k = 0; k < chunk; ++k) {
+                sums.SetValue(i + k, sum.GetValue(k));
+            }
+            SyncFunc<HardEvent::S_V>();
+        }
+        i += chunk;
     }
 }
 #endif
@@ -353,8 +370,8 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
             PipeBarrier<PIPE_V>();
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
             auto result = (plan.width == f) ? arResult(slot) : sums;
-            if (plan.width == f && MegaMoeFlexTrain::Fp32Topk(a)) SyncFunc<HardEvent::S_V>();
-            ReduceDualAxisRows(result, view, take, f, kGroupedScratchOffset);
+            if (MegaMoeFlexTrain::Fp32Topk(a)) SyncFunc<HardEvent::S_V>();
+            ReduceDualAxisRows(result, view, take, f, kGroupedScratchOffset, kUbBytes - kGroupedScratchOffset);
 #else
             if (plan.width == f) {
                 uint32_t shape[2] = {take, f};
@@ -453,7 +470,8 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
         }
         PipeBarrier<PIPE_V>();
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
-        ReduceDualAxisRows(sums, products, take, f, kReductionScratchOffset);
+        if (MegaMoeFlexTrain::Fp32Topk(a)) SyncFunc<HardEvent::S_V>();
+        ReduceDualAxisRows(sums, products, take, f, kReductionScratchOffset, kDpMapBase - kReductionScratchOffset);
 #else
         if (plan.width == f) {
             uint32_t shape[2] = {take, f};
@@ -587,8 +605,8 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
     // In the terminal dP pass scalar scatters the preceding batch while AR
     // reduces the next one. Keep either the BF16 cast or the original FP32
     // sums live alongside the matching map until the scatter has read them.
-    const bool overlap = (a.backwardTransportFlags & kDpOverlap) && readyGrad_ && dxVisit && !wholePage &&
-                         flexBatch && fullWidthReduce && a.mapStride <= 8U;
+    const bool overlap = (a.backwardTransportFlags & kDpOverlap) && readyGrad_ && (dxVisit || !pair) &&
+                         !wholePage && flexBatch && fullWidthReduce && a.mapStride <= 8U;
     const bool stageFp32 = overlap && MegaMoeFlexTrain::Fp32Topk(a);
     const uint32_t alternateOffset = grouped1792 ? GroupedDpUb::alternate : kCachedReductionOffset;
     LocalTensor<float> alternate{TPosition::VECCALC, alternateOffset, productsBytes / kFloatBytes};
@@ -712,14 +730,16 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
 #endif
         }
         LocalTensor<float> sums{TPosition::VECCALC, DpUb::sums + (stageFp32 ? shift : sendShift), kMaxBatchRows};
-        if (stageFp32) SyncFunc<HardEvent::S_V>();
+        if (MegaMoeFlexTrain::Fp32Topk(a)) SyncFunc<HardEvent::S_V>();
         PipeBarrier<PIPE_V>();
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
-        // Both product banks are live when prefetching. A pipelined batch fits
-        // eight rows of F <= 2944, so one row needs 64 partials and 8 result slots.
+        // Both product banks are live when prefetching. A pipelined batch leaves
+        // 8 KiB before DpUb::maps + DpUb::sendShift, fitting 8 * 64 partials + 8 results (2080 B).
         constexpr uint32_t afterBanks = DpUb::alternate + (DpUb::alternate - DpUb::products);
-        static_assert(afterBanks + (64U + 8U) * sizeof(float) <= DpUb::maps + DpUb::sendShift);
-        ReduceDualAxisRows(sums, current, take, f, pipeline ? afterBanks : reductionScratchOffset);
+        static_assert(afterBanks + (8U * 64U + 8U) * sizeof(float) <= DpUb::maps + DpUb::sendShift);
+        const uint32_t dualAxisCap =
+            pipeline ? ((DpUb::maps + DpUb::sendShift) - afterBanks) : (DpUb::maps - reductionScratchOffset);
+        ReduceDualAxisRows(sums, current, take, f, pipeline ? afterBanks : reductionScratchOffset, dualAxisCap);
 #else
         if (plan.width == f) {
             uint32_t shape[2] = {take, f};
@@ -858,15 +878,16 @@ __aicore__ inline bool FusedTrain::QuantizeHpUb(LocalTensor<bfloat16_t> hp, uint
             }
             PipeBarrier<PIPE_V>();
             ZeroTokenTail(transposed, cols, valid);
+            const bool cacheTokenData = Total() <= 49152U;
             if (aggressivePipe) {
                 hpQuant.QuantizeTileSlot(qSlot, transposed.ReinterpretCast<bfloat16_t>(),
                                          Addr(a.bt + uint64_t(before) * a.ffn),
                                          Addr(a.sbt + uint64_t(before / 32) * a.ffn), cols, 64, pad,
-                                         uint64_t(column + band) * pad + row + token, true, readyGrad_);
+                                         uint64_t(column + band) * pad + row + token, cacheTokenData, readyGrad_);
             } else {
                 hpQuant.QuantizeTile(transposed.ReinterpretCast<bfloat16_t>(), Addr(a.bt + uint64_t(before) * a.ffn),
                                      Addr(a.sbt + uint64_t(before / 32) * a.ffn), cols, 64, pad,
-                                     uint64_t(column + band) * pad + row + token, true);
+                                     uint64_t(column + band) * pad + row + token, cacheTokenData);
             }
         }
     }
@@ -930,11 +951,13 @@ __aicore__ inline void FusedTrain::QuantizeDzTokens(LocalTensor<bfloat16_t> gate
                 PipeBarrier<PIPE_V>();
                 if (!paired128) ZeroTokenTail(transposed, columns, validRows);
                 const uint64_t offset = plane.Offset(feature, a.ffn, pad, localRow + token);
+                const bool cacheTokenData = Total() <= 49152U;
                 if (aggressivePipe) {
                     quant.QuantizeTileSlot(qSlot, transposed.ReinterpretCast<bfloat16_t>(), q, scale,
-                                           columns, depth, pad, offset, true, readyGrad_);
+                                           columns, depth, pad, offset, cacheTokenData, readyGrad_);
                 } else {
-                    quant.QuantizeTile(transposed.ReinterpretCast<bfloat16_t>(), q, scale, columns, 64, pad, offset, true);
+                    quant.QuantizeTile(transposed.ReinterpretCast<bfloat16_t>(), q, scale, columns, 64, pad, offset,
+                                       cacheTokenData);
                 }
                 // The ticket was enqueued before the first transpose. dX can
                 // proceed as soon as the two feature stores retire.
@@ -968,7 +991,7 @@ __aicore__ inline void FusedTrain::TokenQuantRange(uint64_t source, uint64_t q, 
 DEEPEP_MEGAMOE_FLEX_STAGE
 __aicore__ inline void FusedTrain::TokenQuantRows(uint64_t source, uint64_t q, uint64_t scale, uint32_t width,
                                                   uint32_t worker, uint32_t workers, uint32_t rows, uint32_t firstRow,
-                                                  uint32_t paddedBefore, uint32_t pitch)
+                                                  uint32_t paddedBefore, uint32_t pitch, bool cacheData)
 {
     const uint32_t pad = (rows + 63) / 64 * 64;
     const uint32_t stride = pitch ? pitch : pad;
@@ -1048,14 +1071,15 @@ __aicore__ inline void FusedTrain::TokenQuantRows(uint64_t source, uint64_t q, u
         }
         SetFlag<HardEvent::V_MTE2>(ev);
         PipeBarrier<PIPE_V>();
+        const bool cacheToken = cacheData || (Total() <= 49152U);
         if (aggressivePipe) {
             quant.QuantizeTileSlot(slot, input.ReinterpretCast<bfloat16_t>(), Addr(q + uint64_t(paddedBefore) * width),
                                    Addr(scale + uint64_t(paddedBefore / 32U) * width), columns, depth, stride,
-                                   uint64_t(feature) * stride + token, true);
+                                   uint64_t(feature) * stride + token, cacheToken);
         } else {
             quant.QuantizeTile(input.ReinterpretCast<bfloat16_t>(), Addr(q + uint64_t(paddedBefore) * width),
                                Addr(scale + uint64_t(paddedBefore / 32U) * width), columns, depth, stride,
-                               uint64_t(feature) * stride + token, true);
+                               uint64_t(feature) * stride + token, cacheToken);
         }
         if (nextTask < totalTasks && !prefetchedNext) {
             loadMat(nextTask, slot ^ 1U);
@@ -1190,7 +1214,7 @@ __aicore__ inline void FusedTrain::TokenQuantTile(uint64_t source, uint64_t q, u
             PipeBarrier<PIPE_V>();
             quant.QuantizeTile(input.ReinterpretCast<bfloat16_t>(), Addr(q + uint64_t(paddedBefore) * width),
                                Addr(scale + uint64_t(paddedBefore / 32) * width), columns, 64, pad,
-                               uint64_t(band) * pad + token, true);
+                               uint64_t(band) * pad + token, Total() <= 49152U);
         }
     }
 }

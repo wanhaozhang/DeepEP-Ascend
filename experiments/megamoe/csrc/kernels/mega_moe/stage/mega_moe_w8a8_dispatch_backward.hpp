@@ -82,10 +82,10 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
     constexpr bool paceGets = false;
     constexpr bool tuneWindow = false;
 #endif
-    // DispatchTiles assigns a single source per band when every peer has a dedicated lane.
-    // Match the X prefetch limit. Keep the original segmentation on mixed-peer teams.
+    // BackwardUdmaQueue() is a strict per-worker bijection at all EP sizes (8..128),
+    // so widening the map/window batch does not share any (peer, qp) across workers.
     const bool wideDy = paceGets && MegaMoeTransport::UseW8A8UdmaSchedule(a.udmaStages) &&
-                        !DispatchBf16() && UsesWaveBackwardParams(a) && !a.dispatchQpPlan && a.world <= GetBlockNum();
+                        !DispatchBf16() && UsesWaveBackwardParams(a) && !a.dispatchQpPlan;
     const uint32_t mapBatch = (wideDy ? kDispatchMapElements : 768U) / a.mapStride;
     for (uint32_t mapBegin = 0; mapBegin < rows; mapBegin += mapBatch) {
         const uint32_t count = rows - mapBegin < mapBatch ? rows - mapBegin : mapBatch;
@@ -98,34 +98,90 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
             if (a.routeWeightsFromMaps) StoreRouteProbabilities(maps, begin + first + mapBegin, count);
             // Bound the outstanding GETs on each peer/QP. Data and scale both
             // land in their final planes before the existing dHp ready signal.
-            const uint32_t window = wideDy ? 128U : (paceGets ? (tuneWindow ? 64U : 32U) : count);
+            const uint32_t window = wideDy ? 256U : (paceGets ? (tuneWindow ? 64U : 32U) : count);
+#ifdef DEEPEP_MEGAMOE_UDMA
+            uint64_t dirtyLo = 0ULL, dirtyHi = 0ULL;
+            const auto quietDirtyDy = [&]() __aicore__ {
+                if (!dirtyLo && !dirtyHi) return;
+                const uint32_t qp = BackwardUdmaQueue();
+                for (uint32_t p = 0U; p < 64U && dirtyLo; ++p, dirtyLo >>= 1U) {
+                    if (dirtyLo & 1ULL) aclshmemx_udma_qp_quiet(static_cast<int>(p), qp);
+                }
+                for (uint32_t p = 0U; p < 64U && dirtyHi; ++p, dirtyHi >>= 1U) {
+                    if (dirtyHi & 1ULL) aclshmemx_udma_qp_quiet(static_cast<int>(64U + p), qp);
+                }
+            };
+#endif
             for (uint32_t done = 0; done < count; done += window) {
                 const uint32_t n = count - done < window ? count - done : window;
-                const uint64_t row = uint64_t(first) + mapBegin + done;
-                const uint64_t offset = row * a.hidden;
-                const auto records = maps[done * a.mapStride];
+                const uint64_t baseRow = uint64_t(first) + mapBegin + done;
 #ifdef DEEPEP_MEGAMOE_UDMA
-                const uint32_t source = static_cast<uint32_t>(records.GetValue(0));
-                if (paceGets && tuneWindow && source != a.rank &&
-                    source == static_cast<uint32_t>(records.GetValue((n - 1U) * a.mapStride))) {
-                    RetireDxPutForPeer(source);
-                    WaitReplaySource(source);
-                    LocalTensor<uint8_t> wqe{TPosition::VECIN, 67 * 1024, 32 * 64};
-                    if (a.dyRowBytes) {
-                        MegaMoeUrma::GetIndexedRows<32>(
-                            Addr(q + row * a.dyRowBytes), Peer(a.rank, peer.xq), n, a.dyRowBytes, source,
-                            BackwardUdmaQueue(), reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()), EVENT_ID3,
-                            [&](uint32_t i) __aicore__ -> uint32_t { return records.GetValue(i * a.mapStride + 1); });
-                        continue;
+                if (paceGets && tuneWindow) {
+                    for (uint32_t sub = 0U; sub < n;) {
+                        const auto records = maps[(done + sub) * a.mapStride];
+                        const uint32_t source = static_cast<uint32_t>(records.GetValue(0));
+                        uint32_t end = sub + 1U;
+                        // maps within an expert are sorted in non-decreasing source order (see SourceRow),
+                        // so matching endpoints on EP<=32 prove a single contiguous source across [done, done + n).
+                        if (sub == 0U && n > 1U && a.world <= 32U &&
+                            static_cast<uint32_t>(maps.GetValue((done + n - 1U) * a.mapStride)) == source) {
+                            end = n;
+                        } else {
+                            while (end < n &&
+                                   static_cast<uint32_t>(maps.GetValue((done + end) * a.mapStride)) == source) {
+                                ++end;
+                            }
+                        }
+                        const uint32_t span = end - sub;
+                        const uint64_t row = baseRow + sub;
+                        const uint64_t offset = row * a.hidden;
+                        if (source != a.rank) {
+                            const bool samePeerPending =
+                                !a.dyRowBytes &&
+                                (source < 64U ? ((dirtyLo & (1ULL << source)) != 0ULL)
+                                              : (source < 128U ? ((dirtyHi & (1ULL << (source - 64U))) != 0ULL)
+                                                               : false));
+                            if (samePeerPending) quietDirtyDy();
+                            RetireDxPutForPeer(source);
+                            WaitReplaySource(source);
+                            LocalTensor<uint8_t> wqe{TPosition::VECIN, 67 * 1024, 32 * 64};
+                            if (a.dyRowBytes) {
+                                MegaMoeUrma::GetIndexedRows<32, false>(
+                                    Addr(q + row * a.dyRowBytes), Peer(a.rank, peer.xq), span, a.dyRowBytes, source,
+                                    BackwardUdmaQueue(), reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()),
+                                    EVENT_ID3,
+                                    [&](uint32_t i) __aicore__ -> uint32_t {
+                                        return records.GetValue(i * a.mapStride + 1);
+                                    });
+                            } else {
+                                MegaMoeUrma::GetIndexedMxRows<false>(
+                                    Addr(q + offset), Addr(s + offset / 32), Peer(a.rank, peer.xq),
+                                    Peer(a.rank, peer.xq + uint64_t(a.maxTokens) * a.hidden), span, a.hidden, source,
+                                    BackwardUdmaQueue(), reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()),
+                                    EVENT_ID3,
+                                    [&](uint32_t i) __aicore__ {
+                                        return static_cast<uint32_t>(records.GetValue(i * a.mapStride + 1));
+                                    });
+                            }
+                            if (source < 64U) dirtyLo |= (1ULL << source);
+                            else if (source < 128U) dirtyHi |= (1ULL << (source - 64U));
+                            else aclshmemx_udma_qp_quiet(static_cast<int>(source), BackwardUdmaQueue());
+                        } else if (a.dyRowBytes) {
+                            FetchRows(records, span, peer.xq, q + row * a.dyRowBytes, a.dyRowBytes);
+                        } else {
+                            FetchRows<false>(records, span, peer.xq, q + offset, a.hidden);
+                            FetchRows(records, span, peer.xq + uint64_t(a.maxTokens) * a.hidden,
+                                      s + offset / 32, a.hidden / 32);
+                        }
+                        sub = end;
                     }
-                    MegaMoeUrma::GetIndexedMxRows(
-                        Addr(q + offset), Addr(s + offset / 32), Peer(a.rank, peer.xq),
-                        Peer(a.rank, peer.xq + uint64_t(a.maxTokens) * a.hidden), n, a.hidden,
-                        source, BackwardUdmaQueue(), reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()), EVENT_ID3,
-                        [&](uint32_t i) __aicore__ { return static_cast<uint32_t>(records.GetValue(i * a.mapStride + 1)); });
                     continue;
                 }
+                quietDirtyDy();
 #endif
+                const uint64_t row = baseRow;
+                const uint64_t offset = row * a.hidden;
+                const auto records = maps[done * a.mapStride];
                 if (a.dyRowBytes) {
                     // Same-rank and mixed-peer bands use the same row layout.
                     FetchRows(records, n, peer.xq, q + row * a.dyRowBytes, a.dyRowBytes);
@@ -134,6 +190,9 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
                 FetchRows<false>(records, n, peer.xq, q + offset, a.hidden);
                 FetchRows(records, n, peer.xq + uint64_t(a.maxTokens) * a.hidden, s + offset / 32, a.hidden / 32);
             }
+#ifdef DEEPEP_MEGAMOE_UDMA
+            quietDirtyDy();
+#endif
             // UDMA quiet covers fetched rows. Route probabilities were stored by MTE3.
             if (paceGets && a.routeWeightsFromMaps) SyncFunc<HardEvent::MTE3_S>();
             continue;

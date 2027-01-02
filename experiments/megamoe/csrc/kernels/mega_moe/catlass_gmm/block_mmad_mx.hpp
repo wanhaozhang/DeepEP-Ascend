@@ -126,8 +126,9 @@ public:
     static constexpr uint32_t L1_SCALE_FACTOR_K = DispatchPolicy::L1_SCALE_FACTOR_K;
     static constexpr bool INDEPENDENT_SCALE = IndependentScale_;
     static constexpr bool WEIGHT_PREFETCH = INDEPENDENT_SCALE && WeightPrefetch_;
-    static constexpr bool TWO_STEP_LOOKAHEAD =
-        TwoStepLookahead_ && INDEPENDENT_SCALE && (L1A_STAGES >= 3) && (L1_SCALE_FACTOR_K >= 2) && (ScaleStages_ >= 2);
+    static constexpr bool CAN_TWO_STEP_LOOKAHEAD =
+        INDEPENDENT_SCALE && (L1A_STAGES >= 3) && (L1_SCALE_FACTOR_K >= 2) && (ScaleStages_ >= 2);
+    static constexpr bool TWO_STEP_LOOKAHEAD = TwoStepLookahead_ && CAN_TWO_STEP_LOOKAHEAD;
     static constexpr uint32_t SFA_STAGES = INDEPENDENT_SCALE ? ScaleStages_ : L1A_STAGES;
     static constexpr uint32_t SFB_STAGES = INDEPENDENT_SCALE ? ScaleStages_ : L1B_STAGES;
     static constexpr uint32_t SF_EVENT_BASE = L1A_STAGES + L1B_STAGES;
@@ -548,13 +549,15 @@ public:
     }
 
     /// Perform a block-scoped matrix multiply-accumulate
-    template <bool DualN = false, class TensorA, class TensorB, class TensorC, class TensorMxScaleA = EmptyClass,
-              class TensorMxScaleB = EmptyClass, class TensorBias = EmptyClass>
+    template <bool DualN = false, bool Lookahead = TWO_STEP_LOOKAHEAD, class TensorA, class TensorB, class TensorC,
+              class TensorMxScaleA = EmptyClass, class TensorMxScaleB = EmptyClass, class TensorBias = EmptyClass>
     CATLASS_DEVICE void operator()(TensorA& tensorA, TensorB& tensorB, TensorC& tensorC, GemmCoord const& actualShape,
                                    TensorMxScaleA const& tensorMxScaleA = {}, TensorMxScaleB const& tensorMxScaleB = {},
                                    TensorBias const& tensorBias = {},
                                    MxKSegment segment = MxKSegment::Complete)
     {
+        static_assert(!DualN || !Lookahead, "DualN and Lookahead are mutually exclusive");
+        constexpr bool useLookahead = !DualN && Lookahead && CAN_TWO_STEP_LOOKAHEAD;
         bool weightPrimed = false;
         bool fullTilePrimed = false;
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
@@ -730,7 +733,7 @@ public:
         uint32_t kL1Loop = CeilDiv<L1_TILE_K>(kBlockActual);
         uint32_t const kL1ScaleLoop = CeilDiv<L1_SCALE_FACTOR_K>(kL1Loop);
         uint32_t const l1ScaleTileK = L1_TILE_K * L1_SCALE_FACTOR_K;
-        if constexpr (TWO_STEP_LOOKAHEAD) {
+        if constexpr (useLookahead) {
             // Prime stage k = 1 into the second L1 data slot before entering the K loop so
             // MTE2 stays 2 K-strips ahead of MMAD using all 3 allocated L1 stages.
             if (kL1Loop >= 2U) {
@@ -755,8 +758,12 @@ public:
             uint32_t l1MxScaleAListIdNext = (l1MxScaleAListId + 1 < SFA_STAGES) ? (l1MxScaleAListId + 1) : 0;
             uint32_t l1MxScaleBListIdNext = (l1MxScaleBListId + 1 < SFB_STAGES) ? (l1MxScaleBListId + 1) : 0;
             uint32_t kL1ActualNext{0};
-            if constexpr (TWO_STEP_LOOKAHEAD) {
+            if constexpr (useLookahead) {
                 kL1Actual = (kL1Idx < kL1Loop - 1U) ? L1_TILE_K : (kBlockActual - kL1Idx * L1_TILE_K);
+                if (kL1Idx + 1U < kL1Loop) {
+                    kL1ActualNext = (kL1Idx + 1U < kL1Loop - 1U) ? L1_TILE_K
+                                                                 : (kBlockActual - (kL1Idx + 1U) * L1_TILE_K);
+                }
                 if (kL1Idx + 2U < kL1Loop) {
                     uint32_t kL1IdxPref = kL1Idx + 2U;
                     uint32_t l1AListIdPref =
@@ -1083,6 +1090,8 @@ protected:
         // FP32 dW shares the original L1 and L0 allocations. Keep each N128
         // half in its own 128 KiB L0C region so FIX can start on the first
         // half while the second finishes its reduction in the same K order.
+    // In `RunDualNBlock` (invoked only when DualN=true), operator() enforces (!DualN || !Lookahead).
+    // Keep class-level !TWO_STEP_LOOKAHEAD check here as well.
         static_assert(INDEPENDENT_SCALE && ENABLE_UNIT_FLAG && !HAS_BIAS &&
             L1_TILE_M == 256 && L1_TILE_N == 256 && L1_TILE_K == 256 &&
             L0_TILE_K == 128 && L0A_STAGES == 2 && L0B_STAGES == 2 &&

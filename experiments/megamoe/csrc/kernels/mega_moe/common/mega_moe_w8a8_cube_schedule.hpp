@@ -104,13 +104,82 @@ MEGAMOE_CUBE_HD constexpr uint32_t WeightStart200B(uint32_t cube, uint32_t order
 
 // Generalized cube-start rotation for any non-zero dW2 remainder on 32 Cubes.
 // Preserves WeightStart200B bit-for-bit when dw2Rem == 2; for other shapes
-// (e.g. rem=16, 20, 24), steps by (dw2Rem + dw1Rem) mod 32.
+// (e.g. rem=8 on Case 1, rem=16, 20, 24), steps by (dw2Rem + dw1Rem) mod 32
+// and mirrors every second full cycle so heavy-K experts pair with light-K
+// experts instead of stacking remainders on the same low-index Cubes.
 MEGAMOE_CUBE_HD constexpr uint32_t WeightStartForShape(uint32_t cube, uint32_t order, bool dw1, uint32_t dw2Rem)
 {
     if (dw2Rem == 2U) return WeightStart200B(cube, order, dw1);
+    if (dw2Rem == 8U) {
+        // For rem=8 (Case 1: dW2=392%32=8, dW1=784%32=16), interleave quadrants
+        // {0, 16, 8, 24} and mirror across 8-expert cycles so order=0 and order=1
+        // are disjoint complements on both dW2 (8..15 vs 24..31 / 0..7 vs 16..23)
+        // and dW1 (8..23 vs 24..31,0..7) rather than double-stacking Cubes 8..15.
+        constexpr uint32_t kRem8Base[4] = {0U, 16U, 8U, 24U};
+        const uint32_t phase = order % 8U;
+        const uint32_t base = kRem8Base[phase < 4U ? phase : (7U - phase)];
+        const uint32_t offset = (base + (dw1 ? 8U : 0U)) % 32U;
+        return (cube + 32U - offset) % 32U;
+    }
     const uint32_t step = (3U * dw2Rem) % 32U;
-    const uint32_t offset = (order * step + (dw1 ? dw2Rem : 0U)) % 32U;
+    uint32_t effective = order;
+    if (step != 0U) {
+        const uint32_t lsb = step & (~step + 1U);
+        const uint32_t period = 32U / lsb;
+        if (period <= 16U) {
+            const uint32_t doublePeriod = 2U * period;
+            const uint32_t phase = order % doublePeriod;
+            effective = phase < period ? phase : (doublePeriod - 1U - phase);
+        }
+    }
+    const uint32_t offset = (effective * step + (dw1 ? dw2Rem : 0U)) % 32U;
     return (cube + 32U - offset) % 32U;
+}
+
+// Cumulative dX tile rotation for shapes without weight remainder rotation
+// (e.g. Case 2 H=6144, F=2048 where Dw2Jobs=192 % 32 == 0). Distributes
+// per-expert dX M*N remainder waves evenly across all Cubes instead of
+// stacking every expert's tail onto Cubes 0..23.
+MEGAMOE_CUBE_HD constexpr uint32_t DxRemainderStart(uint32_t cube, uint32_t cubes, uint32_t priorDxTiles)
+{
+    return cubes ? (cube + cubes - (priorDxTiles % cubes)) % cubes : cube;
+}
+
+// Partition 32B-aligned replica weight GET payload across active QPs in
+// [0, activeWorkers), shifting traffic (3:1 ratio) off 24:8 narrow-plane QPs
+// ((qp & 3U) == 3U) in multi-node runs so the narrow QP never becomes the tail.
+struct UdmaWeightSlice {
+    uint32_t offset;
+    uint32_t bytes;
+};
+
+MEGAMOE_CUBE_HD constexpr uint32_t WidePlaneQpWeight(uint32_t qp, bool avoidNarrow)
+{
+    return (avoidNarrow && (qp & 3U) == 3U) ? 1U : 3U;
+}
+
+MEGAMOE_CUBE_HD constexpr UdmaWeightSlice WeightedUdmaSlice(
+    uint32_t totalBytes, uint32_t activeWorker, uint32_t activeWorkers,
+    uint32_t firstWorker, uint32_t workers, uint32_t qpBase, bool avoidNarrow)
+{
+    if (!activeWorkers || !workers || activeWorker >= activeWorkers) return {0U, 0U};
+    const uint32_t blocks = totalBytes / 32U;
+    if (!avoidNarrow || activeWorkers < 2U) {
+        const uint32_t base = blocks / activeWorkers, extra = blocks % activeWorkers;
+        const uint32_t off = (activeWorker * base + (activeWorker < extra ? activeWorker : extra)) * 32U;
+        const uint32_t cnt = (base + uint32_t(activeWorker < extra)) * 32U;
+        return {off, cnt};
+    }
+    uint32_t totalW = 0U, prefixW = 0U, myW = 0U;
+    for (uint32_t i = 0U; i < activeWorkers; ++i) {
+        const uint32_t w = WidePlaneQpWeight(qpBase + ((firstWorker + i) % workers), true);
+        if (i < activeWorker) prefixW += w;
+        else if (i == activeWorker) myW = w;
+        totalW += w;
+    }
+    const uint32_t beginBlk = static_cast<uint32_t>((uint64_t(blocks) * prefixW) / totalW);
+    const uint32_t endBlk = static_cast<uint32_t>((uint64_t(blocks) * (prefixW + myW)) / totalW);
+    return {beginBlk * 32U, (endBlk - beginBlk) * 32U};
 }
 
 // The owner and the two recipients must decide before any dW1 borrowing.
@@ -118,13 +187,15 @@ MEGAMOE_CUBE_HD constexpr uint32_t WeightStartForShape(uint32_t cube, uint32_t o
 // largest new MXFP8 A/B read (including scales) on either recipient.
 // Both quantities have a common factor 2 * 256 bytes.
 MEGAMOE_CUBE_HD constexpr bool ShouldShareDw1(uint32_t cubes, uint32_t lanes, uint32_t guests,
-                                              uint32_t jobs, uint32_t k)
+                                              uint32_t jobs, uint32_t k, bool tsRsgActive = false)
 {
     if (!cubes || lanes >= cubes || 2U * (cubes - lanes) > lanes || guests == UINT32_MAX ||
         !guests || !k || jobs < cubes) return false;
+    if (tsRsgActive && jobs >= 512U && k >= 6144U) return false;
+    const uint32_t effGuests = (tsRsgActive && k >= 6144U) ? 1U : guests;
     const uint32_t remote = (jobs / cubes + (2U * jobs) / cubes) * 256U;
     const uint32_t extra = (jobs + 2U * cubes - 1U) / (2U * cubes);
-    return uint64_t(guests) * remote > uint64_t(extra) * (k + k / 32U);
+    return uint64_t(effGuests) * remote * 2ULL > 3ULL * uint64_t(extra) * (k + k / 32U);
 }
 
 struct Dw1ShareRange {
